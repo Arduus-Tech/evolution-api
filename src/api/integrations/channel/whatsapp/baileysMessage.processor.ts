@@ -24,8 +24,10 @@ export class BaileysMessageProcessor {
       this.subscription.unsubscribe();
     }
 
-    // Se o Subject foi completado, recriar
-    if (this.messageSubject.closed) {
+    // Se o Subject foi completado, recriar. complete() (onDestroy) deixa
+    // isStopped=true com closed=false: sem olhar isStopped, o processador
+    // reconectado fica parado e a instância segue "open" sem entregar nada.
+    if (this.messageSubject.closed || this.messageSubject.isStopped) {
       this.processorLogs.warn('MessageSubject was closed, recreating...');
       this.messageSubject = new Subject<{
         messages: WAMessage[];
