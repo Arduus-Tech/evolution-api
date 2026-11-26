@@ -29,7 +29,9 @@ COPY ./runWithProvider.js ./
 # Hybria regression tests (M1, M2, M3, M6, S1, S2 and the reply context): they run
 # against the source and the patched node_modules, and a failure stops the build.
 COPY ./test ./test
-RUN node --test test/reply-context.test.mjs test/hybria-session-fixes.test.mjs
+# node --test treats each argument as a glob and silently skips one that matches no
+# file, so the files are checked first and the totals asserted after the run.
+RUN set -e;     for f in test/reply-context.test.mjs test/hybria-session-fixes.test.mjs; do test -f "$f" || { echo "missing $f"; exit 1; }; done;     node --test --test-reporter=tap test/reply-context.test.mjs test/hybria-session-fixes.test.mjs | tee /tmp/hybria-tests.tap;     grep -qx '# fail 0' /tmp/hybria-tests.tap;     grep -qx '# pass 23' /tmp/hybria-tests.tap || { echo "expected 23 passing tests"; exit 1; }
 
 COPY ./Docker ./Docker
 

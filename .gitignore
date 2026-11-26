@@ -37,6 +37,7 @@ lerna-debug.log*
 /test/*
 !/test/reply-context.test.mjs
 !/test/load-message-methods.mjs
+!/test/hybria-session-fixes.test.mjs
 /src/env.yml
 /store
 *.env
