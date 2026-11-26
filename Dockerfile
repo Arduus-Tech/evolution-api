@@ -1,4 +1,5 @@
-FROM node:24-alpine AS builder
+# Base pinned by digest (same Node image as the 04/11 session-fix builds).
+FROM node:24-alpine@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85 AS builder
 
 RUN apk update && \
     apk add --no-cache git ffmpeg wget curl bash openssl
@@ -25,6 +26,11 @@ COPY ./manager ./manager
 COPY ./.env.example ./.env
 COPY ./runWithProvider.js ./
 
+# Hybria regression tests (M1, M2, M3, M6, S1, S2 and the reply context): they run
+# against the source and the patched node_modules, and a failure stops the build.
+COPY ./test ./test
+RUN node --test test/reply-context.test.mjs test/hybria-session-fixes.test.mjs
+
 COPY ./Docker ./Docker
 
 RUN chmod +x ./Docker/scripts/* && dos2unix ./Docker/scripts/*
@@ -43,7 +49,7 @@ ENV LICENSE_ENDPOINT_XOR_KEY=${LICENSE_ENDPOINT_XOR_KEY}
 
 RUN NODE_OPTIONS="--max-old-space-size=2048" npm run build
 
-FROM node:24-alpine AS final
+FROM node:24-alpine@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85 AS final
 
 RUN apk update && \
     apk add tzdata ffmpeg bash openssl
@@ -67,6 +73,11 @@ COPY --from=builder /evolution/runWithProvider.js ./runWithProvider.js
 COPY --from=builder /evolution/tsup.config.ts ./tsup.config.ts
 
 ENV DOCKER_ENV=true
+
+ARG HYBRIA_SOURCE_SHA=unknown
+LABEL org.opencontainers.image.revision="${HYBRIA_SOURCE_SHA}"
+LABEL org.opencontainers.image.version="2.4.0-rc2-hybria-unificada"
+LABEL org.opencontainers.image.source="https://github.com/Arduus-Tech/evolution-api"
 
 EXPOSE 8080
 
