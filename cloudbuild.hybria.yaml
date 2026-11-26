@@ -1,0 +1,26 @@
+# Hybria: build of the unified Evolution image (2.4.0-rc2 + M1, M2, M3, M6, S1, S2).
+#
+# Submit from a `git archive` of the commit, so the source is exactly the commit:
+#   git archive --format=tar.gz -o /tmp/src.tgz HEAD
+#   gcloud builds submit /tmp/src.tgz --project arduus-prod --region southamerica-east1 \
+#     --config cloudbuild.hybria.yaml --substitutions _SOURCE_SHA=$(git rev-parse HEAD)
+#
+# The Dockerfile runs the regression tests in the builder stage: a green build is the
+# test proof. The image goes to the production registry (hybria-images).
+substitutions:
+  _SOURCE_SHA: unknown
+  _IMAGE: southamerica-east1-docker.pkg.dev/arduus-prod/hybria-images/evolution-api-unificada
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --build-arg
+      - HYBRIA_SOURCE_SHA=${_SOURCE_SHA}
+      - -t
+      - ${_IMAGE}:${_SOURCE_SHA}
+      - .
+images:
+  - ${_IMAGE}:${_SOURCE_SHA}
+timeout: 3600s
+options:
+  logging: CLOUD_LOGGING_ONLY
