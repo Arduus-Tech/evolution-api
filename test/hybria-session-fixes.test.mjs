@@ -10,8 +10,9 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { BufferJSON, DisconnectReason, proto } from 'baileys';
+import { BufferJSON, DisconnectReason, getContentType, getDevice, isJidNewsletter, proto } from 'baileys';
 import EventEmitter2 from 'eventemitter2';
+import Long from 'long';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
@@ -675,4 +676,140 @@ test('S1 + 9ea7c0e: /instance/create still takes the new name from the body', as
   });
   assert.equal(out.instance.instanceName, 'nova_instancia');
   assert.equal(out.instance.integration, 'WHATSAPP-BAILEYS');
+});
+
+// ---------------------------------------------------------------- R (regressions against 2.3.7)
+
+// Run the real message handlers of the service. `saved` are the rows the database accepted and
+// `webhooks` what was sent out. Like the real client, the fake one refuses a message without a
+// type, and refuses the whole block when it is one of many.
+function messaging({ stored = null, chats = [], refuse = () => false } = {}) {
+  const saved = [];
+  const updates = [];
+  const webhooks = [];
+  const check = (data) => {
+    if (data.messageType === undefined) throw new Error('Argument `messageType` is missing.');
+    if (refuse(data)) throw new Error('refused by the database');
+  };
+  const Service = loadMembers(
+    'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts',
+    'BaileysStartupService',
+    ['deserializeMessageBuffers', 'messageHandle', 'prepareMessage'],
+    {
+      Buffer,
+      Events: {
+        CHATS_UPSERT: 'chats.upsert',
+        MESSAGES_SET: 'messages.set',
+        MESSAGES_UPDATE: 'messages.update',
+        MESSAGES_UPSERT: 'messages.upsert',
+      },
+      Long,
+      Uint8Array,
+      chatbotController: { emit: async () => {} },
+      chatwootImport: { getRepositoryMessagesCache: () => undefined },
+      console: { log: () => {} },
+      getContentType,
+      getDevice,
+      isJidNewsletter,
+      proto,
+      saveOnWhatsappCache: async () => {},
+      sendTelemetry: () => {},
+      status: { 0: 'ERROR', 1: 'PENDING', 2: 'SERVER_ACK', 3: 'DELIVERY_ACK', 4: 'READ', 5: 'PLAYED' },
+    },
+  );
+  const saveData = { NEW_MESSAGE: true, MESSAGE_UPDATE: true, HISTORIC: true, CHATS: true, CONTACTS: true };
+  const service = Object.assign(new Service(), {
+    logger: silent,
+    instanceId: 'id',
+    instance: { id: 'id', name: 'numero_a' },
+    configService: { get: () => ({ ENABLED: false, ENABLE: false, SAVE_DATA: saveData }) },
+    localSettings: {},
+    localWebhook: {},
+    baileysCache: { get: async () => undefined, set: async () => {} },
+    profilePicture: async () => ({ profilePictureUrl: null }),
+    updateChatUnreadMessages: async () => {},
+    updateMessagesReadedByTimestamp: async () => {},
+    contactHandle: { 'contacts.upsert': async () => {} },
+    sendDataWebhook: (event, data) => webhooks.push({ event, data: structuredClone(data) }),
+    prismaRepository: {
+      $queryRaw: async () => (stored ? [stored] : []),
+      chat: {
+        findFirst: async ({ where }) => chats.find((chat) => chat.remoteJid === where.remoteJid) ?? null,
+        findMany: async () => [],
+        createMany: async () => {},
+        update: async () => {},
+      },
+      contact: { findFirst: async () => null, upsert: async () => {} },
+      message: {
+        findMany: async () => [],
+        create: async ({ data }) => {
+          check(data);
+          saved.push(data);
+          return { ...data, id: data.key.id };
+        },
+        createMany: async ({ data }) => {
+          data.forEach(check);
+          saved.push(...data);
+        },
+      },
+      messageUpdate: { create: async ({ data }) => updates.push(data) },
+    },
+  });
+  return {
+    saved,
+    updates,
+    webhooks,
+    sent: (event) => webhooks.filter((webhook) => webhook.event === event).map(({ data }) => data),
+    receive: (event, payload) => service.messageHandle[event](payload, {}),
+  };
+}
+
+const incoming = (id, message) => ({
+  key: { id, remoteJid: '1@s.whatsapp.net', fromMe: false },
+  message,
+  messageTimestamp: 1,
+  pushName: 'Contato',
+});
+// A message of a kind this Baileys does not know carries nothing it can name.
+const batchWithUnknown = () => [
+  incoming('first', { conversation: 'oi' }),
+  incoming('unknown', { messageContextInfo: {} }),
+  incoming('last', { conversation: 'tudo bem?' }),
+];
+
+test('R1: a message of unknown type is saved and delivered, and so is the rest of its batch', async () => {
+  const number = messaging();
+  await number.receive('messages.upsert', { messages: batchWithUnknown(), type: 'notify' });
+  const expected = [
+    ['first', 'conversation'],
+    ['unknown', 'unknown'],
+    ['last', 'conversation'],
+  ];
+  const summary = (rows) => rows.map(({ key, messageType }) => [key.id, messageType]);
+  assert.deepEqual(summary(number.saved), expected);
+  assert.deepEqual(summary(number.sent('messages.upsert')), expected);
+});
+
+test('R1: a message the database refuses does not stop the next ones', async () => {
+  const number = messaging({ refuse: ({ key }) => key.id === 'refused' });
+  const messages = ['first', 'refused', 'last'].map((id) => incoming(id, { conversation: id }));
+  await number.receive('messages.upsert', { messages, type: 'notify' });
+  assert.deepEqual(
+    number.saved.map(({ key }) => key.id),
+    ['first', 'last'],
+  );
+  assert.deepEqual(
+    number.sent('messages.upsert').map(({ key }) => key.id),
+    ['first', 'last'],
+  );
+});
+
+test('R1: a history block with a message of unknown type is saved and announced', async () => {
+  const number = messaging();
+  await number.receive('messaging-history.set', { messages: batchWithUnknown(), chats: [], contacts: [] });
+  assert.deepEqual(
+    number.saved.map(({ key }) => key.id),
+    ['first', 'unknown', 'last'],
+  );
+  assert.equal(number.sent('messages.set')[0]?.length, 3);
 });

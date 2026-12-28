@@ -1324,8 +1324,10 @@ export class BaileysStartupService extends ChannelStartupService {
       { messages, type, requestId }: { messages: WAMessage[]; type: MessageUpsertType; requestId?: string },
       settings: any,
     ) => {
-      try {
-        for (const received of messages) {
+      for (const received of messages) {
+        // One message that fails must not take the rest of the batch with it: WhatsApp has
+        // already been told they arrived and will not send them again.
+        try {
           if (
             received?.messageStubParameters?.some?.((param) =>
               [
@@ -1797,9 +1799,9 @@ export class BaileysStartupService extends ChannelStartupService {
               update: contactRaw,
               create: contactRaw,
             });
+        } catch (error) {
+          this.logger.error(error);
         }
-      } catch (error) {
-        this.logger.error(error);
       }
     },
 
@@ -5262,7 +5264,9 @@ export class BaileysStartupService extends ChannelStartupService {
           ? 'Você'
           : message?.participant || (message.key?.participant ? message.key.participant.split('@')[0] : null)),
       message: this.deserializeMessageBuffers({ ...message.message }),
-      messageType: getContentType(message.message),
+      // The column is required: without a type the database refuses the message, and in a
+      // history sync the whole block it came in.
+      messageType: getContentType(message.message) || 'unknown',
       messageTimestamp: Long.isLong(message.messageTimestamp)
         ? message.messageTimestamp.toNumber()
         : (message.messageTimestamp as number),
