@@ -267,7 +267,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private _lastStream515At = 0;
   private reconnectAttempts = 0; // Reconnections scheduled since the connection last opened
   private reconnectTimer?: NodeJS.Timeout; // Kept while its attempt runs; unset once cancelled
-  // Outlives `authState`, which a retry replaces with blank credentials when the read fails
+  // Outlives `authState`: a retry that loads blank credentials for a paired number is refused
   private isPaired = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
@@ -345,9 +345,17 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (db.SAVE_DATA.INSTANCE) {
-      const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
+      try {
+        const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
 
-      await authState.removeCreds();
+        await authState.removeCreds();
+      } catch (error) {
+        // The load reads the credentials and throws when that fails. The logout does not need them:
+        // stopping here would leave the session saved, and the number would return on a restart.
+        this.logger.warn(`logoutInstance: session not loaded (${(error as Error)?.message}), erasing it anyway`);
+        // removeCreds would also have dropped the signal keys, which must not outlive the session
+        if (cache?.REDIS.ENABLED) await this.cache.delete(this.instance.id);
+      }
     }
 
     const sessionExists = await this.prismaRepository.session.findFirst({ where: { sessionId: this.instanceId } });
@@ -364,7 +372,9 @@ export class BaileysStartupService extends ChannelStartupService {
   // Logout of a number that is already closed: there is no socket to log out, but a retry may
   // be waiting and the saved session would bring the number back on the next restart.
   public logoutClosedInstance() {
-    const hadSession = this.isPaired;
+    // While the first load after a restart keeps failing, only the pending retry tells that there
+    // is a session: isPaired is set from credentials that were never read.
+    const hadSession = this.isPaired || !!this.reconnectTimer;
     this.stopReconnecting();
     if (hadSession) this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
   }
@@ -377,7 +387,7 @@ export class BaileysStartupService extends ChannelStartupService {
     this.isPaired = false;
   }
 
-  private scheduleReconnect() {
+  public scheduleReconnect() {
     // Wait 3 seconds, doubling up to 60 while the connection does not open, so that a
     // long network outage does not become a rapid reconnection loop
     const delayMs = Math.min(3000 * 2 ** this.reconnectAttempts, 60_000);
@@ -568,8 +578,9 @@ export class BaileysStartupService extends ChannelStartupService {
       const shouldReconnect =
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
 
-      // A paired number loaded after a restart also looks initial, but it has no QR to wait for.
-      if (isInitialConnection && !(this.isPaired && shouldReconnect)) {
+      // A paired number loaded after a restart also looks initial, but it has no QR to wait for:
+      // it retries, or, when WhatsApp ended the session, logs out so that a new QR can be asked for.
+      if (isInitialConnection && !this.isPaired) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
         return;
       }
@@ -750,7 +761,13 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
-    this.instance.authState = await this.defineAuthState();
+    const authState = await this.defineAuthState();
+    // A socket with blank credentials would log a paired number in as a new device, ask for QR
+    // codes nobody scans and stop reconnecting. Throwing leaves it to the next retry.
+    if (this.isPaired && !authState?.state?.creds?.account) {
+      throw new Error('The saved session of a paired number came back without its credentials');
+    }
+    this.instance.authState = authState;
 
     if (number) {
       this.phoneNumber = number;
@@ -1324,8 +1341,10 @@ export class BaileysStartupService extends ChannelStartupService {
       { messages, type, requestId }: { messages: WAMessage[]; type: MessageUpsertType; requestId?: string },
       settings: any,
     ) => {
-      try {
-        for (const received of messages) {
+      for (const received of messages) {
+        // One message that fails must not take the rest of the batch with it: WhatsApp has
+        // already been told they arrived and will not send them again.
+        try {
           if (
             received?.messageStubParameters?.some?.((param) =>
               [
@@ -1628,11 +1647,12 @@ export class BaileysStartupService extends ChannelStartupService {
 
             if (isMedia) {
               if (this.configService.get<S3>('S3').ENABLE) {
-                try {
+                // `break upload` skips only the upload, as a failed one does: a return would leave the
+                // handler, and neither this message nor the rest of the batch would reach the webhook.
+                upload: try {
                   if (isVideo && !this.configService.get<S3>('S3').SAVE_VIDEO) {
                     this.logger.warn('Video upload is disabled. Skipping video upload.');
-                    // Skip video upload by returning early from this block
-                    return;
+                    break upload;
                   }
 
                   const message: any = received;
@@ -1647,7 +1667,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
                     if (!media) {
                       this.logger.verbose('No valid media to upload (messageContextInfo only), skipping MinIO');
-                      return;
+                      break upload;
                     }
 
                     const { buffer, mediaType, fileName, size } = media;
@@ -1797,9 +1817,9 @@ export class BaileysStartupService extends ChannelStartupService {
               update: contactRaw,
               create: contactRaw,
             });
+        } catch (error) {
+          this.logger.error(error);
         }
-      } catch (error) {
-        this.logger.error(error);
       }
     },
 
@@ -1810,6 +1830,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
       for await (const { key, update } of args) {
         const keyAny = key as any;
+        // The webhook carries the addresses as Baileys gave them: the device suffix is what tells
+        // an error on one linked device from an error of the contact. Only the lookups use the cut one.
+        const { remoteJid: receivedRemoteJid, participant: receivedParticipant } = keyAny;
         if (keyAny.remoteJid) {
           keyAny.remoteJid = keyAny.remoteJid.replace(/:.*$/, '');
         }
@@ -1818,7 +1841,6 @@ export class BaileysStartupService extends ChannelStartupService {
         }
 
         const normalizedRemoteJid = keyAny.remoteJid;
-        const normalizedParticipant = keyAny.participant;
 
         if (settings?.groupsIgnore && normalizedRemoteJid?.includes('@g.us')) {
           continue;
@@ -1871,9 +1893,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
           const message: any = {
             keyId: key.id,
-            remoteJid: normalizedRemoteJid,
+            remoteJid: receivedRemoteJid,
             fromMe: key.fromMe,
-            participant: normalizedParticipant,
+            participant: receivedParticipant,
             status: status[update.status] ?? 'SERVER_ACK',
             pollUpdates,
             instanceId: this.instanceId,
@@ -1993,11 +2015,11 @@ export class BaileysStartupService extends ChannelStartupService {
           }
 
           const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
+            where: { instanceId: this.instanceId, remoteJid: normalizedRemoteJid },
           });
 
           if (existingChat) {
-            const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
+            const chatToInsert = { remoteJid: normalizedRemoteJid, instanceId: this.instanceId, unreadMessages: 0 };
 
             this.sendDataWebhook(Events.CHATS_UPSERT, [chatToInsert]);
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
@@ -5262,7 +5284,9 @@ export class BaileysStartupService extends ChannelStartupService {
           ? 'Você'
           : message?.participant || (message.key?.participant ? message.key.participant.split('@')[0] : null)),
       message: this.deserializeMessageBuffers({ ...message.message }),
-      messageType: getContentType(message.message),
+      // The column is required: without a type the database refuses the message, and in a
+      // history sync the whole block it came in.
+      messageType: getContentType(message.message) || 'unknown',
       messageTimestamp: Long.isLong(message.messageTimestamp)
         ? message.messageTimestamp.toNumber()
         : (message.messageTimestamp as number),

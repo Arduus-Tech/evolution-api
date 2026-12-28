@@ -10,8 +10,9 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { BufferJSON, DisconnectReason, proto } from 'baileys';
+import { BufferJSON, DisconnectReason, getContentType, getDevice, isJidNewsletter, proto } from 'baileys';
 import EventEmitter2 from 'eventemitter2';
+import Long from 'long';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
@@ -33,7 +34,7 @@ const quietLogger = class {
 };
 
 // Transpile one TypeScript module to CommonJS and evaluate it with the given module stubs.
-function loadTs(path, stubs, source = read(path)) {
+function loadTs(path, stubs, source = read(path), globals = {}) {
   const js = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -42,9 +43,8 @@ function loadTs(path, stubs, source = read(path)) {
     if (name in stubs) return stubs[name];
     return require(name);
   };
-  vm.runInNewContext(js, { module, exports: module.exports, require: localRequire, console, setTimeout }, {
-    timeout: 5000,
-  });
+  const sandbox = { module, exports: module.exports, require: localRequire, console, setTimeout, ...globals };
+  vm.runInNewContext(js, sandbox, { timeout: 5000 });
   return module.exports;
 }
 
@@ -238,7 +238,7 @@ function loadMembers(path, className, names, globals) {
 
 const silent = new quietLogger();
 const configService = {
-  get: () => ({ ENABLED: false, REDIS: { ENABLED: false }, SAVE_DATA: { INSTANCE: true } }),
+  get: () => ({ ENABLED: false, REDIS: { ENABLED: false }, SAVE_DATA: { INSTANCE: true }, CONNECTION: {} }),
 };
 
 // Run the real connection code of the service, the real session store, the real logout and
@@ -248,21 +248,29 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const effects = [];
   const timers = [];
   const sockets = [];
-  const database = { up: true, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
+  // `failingReads` is how many of the next reads of the session fail while the rest works
+  const database = { up: true, failingReads: 0, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
   const query = (run) => async (args) => {
     if (!database.up) throw new Error('database unreachable');
     return run(args);
   };
   const prismaRepository = {
     session: {
-      findUnique: query(() => database.session),
+      findUnique: query(() => {
+        if (database.failingReads > 0 && database.failingReads--) throw new Error('connection reset');
+        return database.session;
+      }),
       findFirst: query(() => database.session),
       create: query(({ data }) => (database.session = { creds: data.creds })),
       update: query(({ data }) => (database.session = { creds: data.creds })),
       delete: query(() => (database.session = null)),
       deleteMany: query(() => (database.session = null)),
     },
-    instance: { findFirst: query(() => ({ id: 'id' })), update: query(() => ({ id: 'id' })) },
+    instance: {
+      findFirst: query(() => ({ id: 'id' })),
+      findMany: query(() => [{ id: 'id', name: 'numero_a', connectionStatus: 'open' }]),
+      update: query(() => ({ id: 'id' })),
+    },
   };
   const { default: useMultiFileAuthStatePrisma } = loadTs('src/utils/use-multi-file-auth-state-prisma.ts', {
     '@api/server.module': { prismaRepository },
@@ -334,6 +342,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
   Object.assign(instance, {
     logger: silent,
     instanceId: 'id',
+    setInstance: () => {},
     instance: { id: 'id', name: 'numero_a', wuid, qrcode: { count: qrCount }, authState: { state: { creds } } },
     stateConnection: { state: 'open' },
     eventProcessingQueue: Promise.resolve(),
@@ -358,8 +367,15 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const Monitor = loadMembers(
     'src/api/services/monitor.service.ts',
     'WAMonitoringService',
-    ['removeInstance', 'cleaningUp'],
-    { Events: {}, INSTANCE_DIR: 'instances', join: () => 'unused', rmSync: () => {} },
+    ['removeInstance', 'cleaningUp', 'loadInstance', 'loadInstancesFromDatabasePostgres', 'setInstance'],
+    {
+      Events: {},
+      INSTANCE_DIR: 'instances',
+      Integration: {},
+      channelController: { init: () => instance },
+      join: () => 'unused',
+      rmSync: () => {},
+    },
   );
   const monitor = Object.assign(new Monitor(), {
     logger: silent,
@@ -399,6 +415,15 @@ function connection({ creds, wuid, qrCount = 0 }) {
     // Let every pending retry fire, if any is left
     elapse: async () => {
       for (const { run } of timers.splice(0)) await run();
+    },
+    loadSession: () => useMultiFileAuthStatePrisma('id', {}),
+    // Start the server again: nothing in memory, and the real monitor loads the saved instances
+    restart: async () => {
+      delete waInstances.numero_a;
+      instance.instance.authState = undefined;
+      instance.stateConnection = { state: 'close' };
+      await monitor.loadInstance();
+      await tick();
     },
     isOnline: () => sockets.slice(1).some((socket) => !socket.ended),
   });
@@ -506,12 +531,12 @@ test('S3: a retry that could not read the session does not turn the next 408 int
   number.database.up = false;
   await number.retry();
   number.database.up = true;
-  assert.equal(number.instance.instance.authState.state.creds.account, undefined, 'blank credentials in memory');
+  assert.deepEqual(number.effects, [], 'no socket without the credentials');
   await number.close(408);
   await tick();
   assert.equal(number.database.session, saved, 'the saved session is kept');
   await number.retry();
-  assert.deepEqual(number.effects, ['connect', 'connect']);
+  assert.deepEqual(number.effects, ['connect']);
   assert.ok(number.instance.instance.authState.state.creds.account, 'and used again');
 });
 
@@ -675,4 +700,476 @@ test('S1 + 9ea7c0e: /instance/create still takes the new name from the body', as
   });
   assert.equal(out.instance.instanceName, 'nova_instancia');
   assert.equal(out.instance.integration, 'WHATSAPP-BAILEYS');
+});
+
+// ---------------------------------------------------------------- R (regressions against 2.3.7)
+
+// What the outside is told when the connection changes, in order, beside `effects`.
+function announcements(number) {
+  const webhooks = [];
+  const rows = [];
+  number.instance.sendDataWebhook = (event, data) => webhooks.push({ event, ...data });
+  const { instance } = number.instance.prismaRepository;
+  const update = instance.update;
+  instance.update = async (args) => {
+    rows.push(args.data);
+    return update(args);
+  };
+  return { webhooks, rows };
+}
+
+test('R2: a paired number refused on its first connection after a restart is logged out', async () => {
+  for (const code of [401, 402, 403, 406]) {
+    const number = connection({ creds: PAIRED });
+    const { webhooks, rows } = announcements(number);
+    await number.close(code);
+    await tick();
+    assert.deepEqual(number.effects, ['logout.instance'], `${code} logs out`);
+    assert.equal(number.timers.length, 0, `${code} does not reconnect`);
+    const status = webhooks.find(({ event }) => event === 'status.instance');
+    assert.equal(status?.status, 'closed');
+    assert.equal(status.disconnectionReasonCode, code);
+    const update = webhooks.find(({ event }) => event === 'connection.update');
+    assert.equal(update?.state, 'close');
+    assert.equal(update.statusReason, code);
+    assert.equal(rows[0].connectionStatus, 'close');
+    assert.equal(rows[0].disconnectionReasonCode, code);
+
+    assert.equal(number.database.session, null, 'the refused session is erased');
+    await number.instance.connectToWhatsapp();
+    const { creds } = number.instance.instance.authState.state;
+    assert.equal(creds.account, undefined, 'the next connect starts a new pairing');
+  }
+});
+
+test('R2: an instance that never paired and closes before any QR stays quiet', async () => {
+  for (const creds of [{}, NEVER_PAIRED]) {
+    for (const code of [401, 408, 500]) {
+      const number = connection({ creds });
+      const { webhooks, rows } = announcements(number);
+      await number.close(code);
+      assert.deepEqual([number.effects, number.timers, webhooks, rows], [[], [], [], []], `${code}`);
+    }
+  }
+});
+
+const { MessageSubtype, TypeMediaMessage } = loadTs('src/api/types/wa.types.ts', {});
+const { hasValidMediaContent } = loadMembers(
+  'src/api/services/channel.service.ts',
+  'ChannelStartupService',
+  ['hasValidMediaContent'],
+  {},
+).prototype;
+
+// Run the real message handlers of the service. `saved` are the rows the database accepted and
+// `webhooks` what was sent out. Like the real client, the fake one refuses a message without a
+// type, and refuses the whole block when it is one of many.
+function messaging({ stored = null, chats = [], refuse = () => false, s3 } = {}) {
+  const saved = [];
+  const updates = [];
+  const webhooks = [];
+  const check = (data) => {
+    if (data.messageType === undefined) throw new Error('Argument `messageType` is missing.');
+    if (refuse(data)) throw new Error('refused by the database');
+  };
+  const Service = loadMembers(
+    'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts',
+    'BaileysStartupService',
+    ['deserializeMessageBuffers', 'getBase64FromMediaMessage', 'messageHandle', 'prepareMessage'],
+    {
+      BadRequestException: Error,
+      Buffer,
+      Events: {
+        CHATS_UPSERT: 'chats.upsert',
+        MESSAGES_SET: 'messages.set',
+        MESSAGES_UPDATE: 'messages.update',
+        MESSAGES_UPSERT: 'messages.upsert',
+      },
+      Long,
+      MessageSubtype,
+      TypeMediaMessage,
+      Uint8Array,
+      chatbotController: { emit: async () => {} },
+      chatwootImport: { getRepositoryMessagesCache: () => undefined },
+      console: { log: () => {} },
+      downloadMediaMessage: async () => Buffer.from('media'),
+      getContentType,
+      getDevice,
+      isJidNewsletter,
+      join: (...parts) => parts.join('/'),
+      mimeTypes: { extension: () => 'bin', lookup: () => 'application/octet-stream' },
+      P: () => silent,
+      proto,
+      s3Service: {
+        uploadFile: async () => {
+          throw new Error('storage unreachable');
+        },
+      },
+      saveOnWhatsappCache: async () => {},
+      sendTelemetry: () => {},
+      status: { 0: 'ERROR', 1: 'PENDING', 2: 'SERVER_ACK', 3: 'DELIVERY_ACK', 4: 'READ', 5: 'PLAYED' },
+    },
+  );
+  const saveData = { NEW_MESSAGE: true, MESSAGE_UPDATE: true, HISTORIC: true, CHATS: true, CONTACTS: true };
+  const service = Object.assign(new Service(), {
+    logger: silent,
+    instanceId: 'id',
+    instance: { id: 'id', name: 'numero_a' },
+    configService: {
+      get: (name) => ({ ENABLED: false, ENABLE: false, SAVE_DATA: saveData, ...(name === 'S3' && s3) }),
+    },
+    hasValidMediaContent,
+    client: {},
+    localSettings: {},
+    localWebhook: {},
+    baileysCache: { get: async () => undefined, set: async () => {} },
+    profilePicture: async () => ({ profilePictureUrl: null }),
+    updateChatUnreadMessages: async () => {},
+    updateMessagesReadedByTimestamp: async () => {},
+    contactHandle: { 'contacts.upsert': async () => {} },
+    sendDataWebhook: (event, data) => webhooks.push({ event, data: structuredClone(data) }),
+    prismaRepository: {
+      $queryRaw: async () => (stored ? [stored] : []),
+      chat: {
+        findFirst: async ({ where }) => chats.find((chat) => chat.remoteJid === where.remoteJid) ?? null,
+        findMany: async () => [],
+        createMany: async () => {},
+        update: async () => {},
+      },
+      contact: { findFirst: async () => null, upsert: async () => {} },
+      message: {
+        findMany: async () => [],
+        create: async ({ data }) => {
+          check(data);
+          saved.push(data);
+          return { ...data, id: data.key.id };
+        },
+        createMany: async ({ data }) => {
+          data.forEach(check);
+          saved.push(...data);
+        },
+      },
+      messageUpdate: { create: async ({ data }) => updates.push(data) },
+    },
+  });
+  return {
+    saved,
+    updates,
+    webhooks,
+    sent: (event) => webhooks.filter((webhook) => webhook.event === event).map(({ data }) => data),
+    receive: (event, payload) => service.messageHandle[event](payload, {}),
+  };
+}
+
+const incoming = (id, message) => ({
+  key: { id, remoteJid: '1@s.whatsapp.net', fromMe: false },
+  message,
+  messageTimestamp: 1,
+  pushName: 'Contato',
+});
+// A message of a kind this Baileys does not know carries nothing it can name.
+const batchWithUnknown = () => [
+  incoming('first', { conversation: 'oi' }),
+  incoming('unknown', { messageContextInfo: {} }),
+  incoming('last', { conversation: 'tudo bem?' }),
+];
+
+test('R1: a message of unknown type is saved and delivered, and so is the rest of its batch', async () => {
+  const number = messaging();
+  await number.receive('messages.upsert', { messages: batchWithUnknown(), type: 'notify' });
+  const expected = [
+    ['first', 'conversation'],
+    ['unknown', 'unknown'],
+    ['last', 'conversation'],
+  ];
+  const summary = (rows) => rows.map(({ key, messageType }) => [key.id, messageType]);
+  assert.deepEqual(summary(number.saved), expected);
+  assert.deepEqual(summary(number.sent('messages.upsert')), expected);
+});
+
+test('R1: a message the database refuses does not stop the next ones', async () => {
+  const number = messaging({ refuse: ({ key }) => key.id === 'refused' });
+  const messages = ['first', 'refused', 'last'].map((id) => incoming(id, { conversation: id }));
+  await number.receive('messages.upsert', { messages, type: 'notify' });
+  assert.deepEqual(
+    number.saved.map(({ key }) => key.id),
+    ['first', 'last'],
+  );
+  assert.deepEqual(
+    number.sent('messages.upsert').map(({ key }) => key.id),
+    ['first', 'last'],
+  );
+});
+
+test('R1: a history block with a message of unknown type is saved and announced', async () => {
+  const number = messaging();
+  await number.receive('messaging-history.set', { messages: batchWithUnknown(), chats: [], contacts: [] });
+  assert.deepEqual(
+    number.saved.map(({ key }) => key.id),
+    ['first', 'unknown', 'last'],
+  );
+  assert.equal(number.sent('messages.set')[0]?.length, 3);
+});
+
+// Both messages of a batch, as they reach the webhook when the storage refuses every upload
+async function deliveredWithMedia(media, s3) {
+  const number = messaging({ s3: { ENABLE: true, SAVE_VIDEO: true, ...s3 } });
+  const messages = [incoming('media', media), incoming('last', { conversation: 'oi' })];
+  await number.receive('messages.upsert', { messages, type: 'notify' });
+  const delivered = number.sent('messages.upsert');
+  assert.deepEqual(
+    delivered.map(({ key }) => key.id),
+    ['media', 'last'],
+  );
+  assert.ok(!('mediaUrl' in delivered[0].message));
+  return delivered;
+}
+
+test('R1: a media message with nothing to download is delivered, and so is the next one', async () => {
+  const nothing = { documentWithCaptionMessage: { message: { messageContextInfo: {} } } };
+  const failing = { documentWithCaptionMessage: { message: {} } };
+  assert.deepEqual(await deliveredWithMedia(nothing), await deliveredWithMedia(failing), 'as when the upload fails');
+});
+
+test('R1: with video upload off a video is delivered, and so is the next message', async () => {
+  const video = () => ({ videoMessage: { mimetype: 'video/mp4', caption: 'oi' } });
+  const delivered = await deliveredWithMedia(video(), { SAVE_VIDEO: false });
+  assert.deepEqual(delivered[0].message, video());
+  assert.deepEqual(delivered, await deliveredWithMedia(video()), 'as when the upload fails');
+});
+
+test('R3: a device error reaches the webhook with the device suffix and the domain', async () => {
+  const stored = { id: 'row', key: { id: 'sent', remoteJid: '1@lid', fromMe: true }, status: 'SERVER_ACK' };
+  const number = messaging({ stored });
+  const key = { id: 'sent', remoteJid: '1:7@lid', fromMe: true, participant: '2:3@lid' };
+  await number.receive('messages.update', [{ key, update: { status: 0 } }]);
+  const expected = {
+    keyId: 'sent',
+    remoteJid: '1:7@lid',
+    fromMe: true,
+    participant: '2:3@lid',
+    status: 'ERROR',
+    pollUpdates: undefined,
+    instanceId: 'id',
+    messageId: 'row',
+  };
+  assert.deepEqual(number.sent('messages.update'), [expected]);
+  assert.deepEqual(
+    number.updates.map((row) => ({ ...row })),
+    [expected],
+  );
+});
+
+test('R3: a receipt from the contact still finds its chat', async () => {
+  const stored = { id: 'row', key: { id: 'sent', remoteJid: '1@lid', fromMe: true }, status: 'SERVER_ACK' };
+  const number = messaging({ stored, chats: [{ id: 'chat', remoteJid: '1@lid' }] });
+  const key = { id: 'sent', remoteJid: '1@lid', fromMe: true };
+  await number.receive('messages.update', [{ key, update: { status: 3 } }]);
+  assert.equal(number.sent('messages.update')[0]?.remoteJid, '1@lid');
+  assert.equal(number.sent('chats.upsert')[0]?.[0].remoteJid, '1@lid');
+});
+
+test('R4: a failed read of the saved session does not replace it with a blank one', async () => {
+  const number = connection({ creds: PAIRED });
+  const saved = number.database.session;
+  number.database.failingReads = 1;
+  await assert.rejects(number.loadSession());
+  assert.equal(number.database.session, saved);
+  const { state } = await number.loadSession();
+  assert.equal(state.creds.account.details, PAIRED.account.details, 'the next read finds it');
+});
+
+test('R4: a paired number whose retry cannot read the session tries again later', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const saved = number.database.session;
+  await number.close(428);
+  number.database.failingReads = 1;
+  await number.retry();
+  assert.deepEqual(number.effects, [], 'no socket');
+  assert.equal(number.database.session, saved, 'the session is kept');
+  assert.equal(number.timers.length, 1, 'another retry is pending');
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect']);
+  assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
+});
+
+test('R4: a paired number whose retry loads blank credentials opens no socket', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.close(428);
+  number.database.session = { creds: JSON.stringify('{}') };
+  await number.retry();
+  assert.deepEqual(number.effects, []);
+  assert.equal(number.timers.length, 1, 'another retry is pending');
+});
+
+test('R4: an instance without a saved session still starts blank and can pair', async () => {
+  const number = connection({ creds: {} });
+  number.database.session = null;
+  await number.instance.connectToWhatsapp();
+  assert.deepEqual(number.effects, ['connect']);
+  assert.equal(number.database.session?.creds, JSON.stringify('{}'), 'blank credentials are saved');
+});
+
+test('R4: a number whose session cannot be read at startup is kept and retried', async () => {
+  const number = connection({ creds: PAIRED });
+  const saved = number.database.session;
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  number.database.failingReads = 2;
+  await number.restart();
+  process.off('unhandledRejection', onUnhandled);
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(number.effects, [], 'no socket');
+  assert.equal(number.database.session, saved, 'the session is kept');
+  const { instance } = await number.api.connectionState({ instanceName: 'numero_a' });
+  assert.equal(instance.state, 'close', 'the API still knows the instance');
+
+  const delays = [];
+  while (number.timers.length) {
+    delays.push(number.timers[0].ms);
+    await number.retry();
+  }
+  assert.deepEqual(delays, [3000, 6000], 'same back-off as any other retry');
+  assert.deepEqual(number.effects, ['connect']);
+  assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
+});
+
+test('R4: an API logout whose read of the session fails still erases it and closes the row', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const { rows } = announcements(number);
+  number.database.failingReads = 1;
+  const { status } = await number.api.logout({ instanceName: 'numero_a' });
+  assert.equal(status, 'SUCCESS');
+  assert.equal(number.database.failingReads, 0, 'the read did fail');
+  assert.equal(number.database.session, null, 'no session left for the next restart');
+  assert.deepEqual(
+    rows.map(({ connectionStatus }) => connectionStatus),
+    ['close'],
+  );
+});
+
+test('R4: an API logout whose read of the session fails still drops the signal keys in Redis', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const redis = new Map([['id', 'signal keys']]);
+  const config = { ...configService.get(), REDIS: { ENABLED: true, SAVE_INSTANCES: false } };
+  number.instance.configService = { get: () => config };
+  number.instance.cache = { delete: async (key) => redis.delete(key) };
+  number.database.failingReads = 1;
+  await number.api.logout({ instanceName: 'numero_a' });
+  assert.equal(redis.size, 0);
+  assert.equal(number.database.session, null);
+});
+
+test('R4: a number logged out while its first load is being retried does not come back', async () => {
+  const number = connection({ creds: PAIRED });
+  number.database.failingReads = 1;
+  await number.restart();
+  assert.equal(number.timers.length, 1, 'a retry is pending');
+  const { status } = await number.api.logout({ instanceName: 'numero_a' });
+  await tick();
+  assert.equal(status, 'SUCCESS');
+  assert.equal(number.timers.length, 0);
+  assert.equal(number.database.session, null, 'no session left for the next restart');
+  assert.deepEqual(number.effects, ['logout.instance'], 'and no connection');
+});
+
+// The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with
+// `page`, and `secondSource` what Baileys' own lookup does.
+// Limits run out at once; `waited` adds them up, so it is how long a stuck lookup would take.
+function versionLookup({ cache, online, page = '"client_revision":222', secondSource }) {
+  const lookup = { waited: 0, engines: 0, fetches: 0 };
+  const expire = (run, ms) => {
+    lookup.waited += ms;
+    setImmediate(run);
+  };
+  const never = () => new Promise(() => {});
+  const engine = { get: never, set: never, ...cache };
+  const { fetchLatestWaWebVersion } = loadTs(
+    'src/utils/fetchLatestWaWebVersion.ts',
+    {
+      axios: {
+        default: {
+          get: (_url, { signal }) => {
+            lookup.fetches++;
+            if (online) return Promise.resolve({ data: page });
+            return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+          },
+        },
+      },
+      baileys: {
+        DEFAULT_CONNECTION_CONFIG: { version: [2, 3000, 111] },
+        fetchLatestBaileysVersion: secondSource ?? never,
+      },
+      '../api/services/cache.service': loadTs('src/api/services/cache.service.ts', {
+        '@config/logger.config': { Logger: quietLogger },
+      }),
+      '../cache/cacheengine': {
+        CacheEngine: class {
+          constructor() {
+            lookup.engines++;
+          }
+          getEngine() {
+            return engine;
+          }
+        },
+      },
+      '../config/env.config': { configService: { get: () => ({}) } },
+    },
+    undefined,
+    {
+      setTimeout: expire,
+      AbortSignal: {
+        timeout: (ms) => {
+          const controller = new AbortController();
+          expire(() => controller.abort(), ms);
+          return controller.signal;
+        },
+      },
+    },
+  );
+  lookup.run = async () => {
+    const stuck = new Promise((resolve) => setTimeout(resolve, 300, { version: ['no answer'] }));
+    return [...(await Promise.race([fetchLatestWaWebVersion({}), stuck])).version].join('.');
+  };
+  return lookup;
+}
+
+test('R5: with the cache and the internet down the version lookup falls back in time', async () => {
+  const lookup = versionLookup({ online: false });
+  assert.equal(await lookup.run(), '2.3000.111', 'the version Baileys ships');
+  assert.ok(lookup.waited < 8000, `answers in ${lookup.waited} ms, before a health check gives up`);
+});
+
+test('R5: with only the cache down the version still comes from WhatsApp', async () => {
+  const lookup = versionLookup({ online: true });
+  for (let n = 0; n < 3; n++) assert.equal(await lookup.run(), '2.3000.222');
+  assert.equal(lookup.engines, 1, 'repeated health checks do not open one cache client each');
+});
+
+test('R5: a healthy cache still answers without a fetch', async () => {
+  const cached = { version: [2, 3000, 333], isLatest: true };
+  const lookup = versionLookup({ cache: { get: async () => cached }, online: true });
+  assert.equal(await lookup.run(), '2.3000.333');
+  assert.equal(lookup.fetches, 0);
+});
+
+test('R5: the bundled version is used only until the second source answers again', async () => {
+  const slow = () => new Promise(() => {});
+  // What Baileys returns when its own fetch fails
+  const failed = async () => ({ version: [2, 3000, 111], isLatest: false, error: new Error('refused') });
+  const answers = async () => ({ version: [2, 3000, 999], isLatest: true });
+  for (const whatsapp of [{ online: false }, { online: true, page: 'no revision here' }]) {
+    for (const down of [slow, failed]) {
+      const redis = new Map();
+      const cache = { get: async (key) => redis.get(key), set: async (key, value) => redis.set(key, value) };
+      let second = down;
+      const lookup = versionLookup({ ...whatsapp, cache, secondSource: () => second() });
+      assert.equal(await lookup.run(), '2.3000.111', 'the version Baileys ships');
+      second = answers;
+      assert.equal(await lookup.run(), '2.3000.999');
+      second = down;
+      assert.equal(await lookup.run(), '2.3000.999', 'a real answer is still cached');
+    }
+  }
 });
