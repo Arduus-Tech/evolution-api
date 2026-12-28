@@ -1,5 +1,5 @@
 // Hybria: regression tests for the fixes carried by the hybria/2.4.0-rc2-unificada
-// branch (M1, M2, M3, M6, S1, S2). They run inside the Docker builder, after
+// branch (M1, M2, M3, M6, S1, S2, S3). They run inside the Docker builder, after
 // `npm ci` (so the Baileys patch is applied) and before `npm run build`.
 //
 // They are the source-level port of the 04/11 checks (verify.cjs, which tested the
@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { BufferJSON, proto } from 'baileys';
+import { BufferJSON, DisconnectReason, proto } from 'baileys';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
@@ -206,6 +206,141 @@ test('S2: a 401 right after stream:error 515 is treated as a reconnect, not a lo
   assert.ok(source.includes('_lastStream515At'), '515 timestamp tracked');
   assert.ok(source.includes('STREAM_515_RECONNECT_GRACE_MS'), 'grace window named');
   assert.ok(source.includes("'CB:stream:error'"), 'stream:error listener');
+});
+
+// ---------------------------------------------------------------- S3
+
+const PAIRED = { me: { id: 'paired' }, account: { details: 'signed at pairing' } };
+// requestPairingCode() writes `me` before the phone accepts the code.
+const NEVER_PAIRED = { me: { id: 'asked for a pairing code', name: '~' } };
+
+// Run the real connectionUpdate() on a service whose transport and database are
+// stubbed. `effects` is what the outside sees; `timers` are the pending retries.
+function connection({ creds, wuid, qrCount = 0 }) {
+  const path = 'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts';
+  const source = ts.createSourceFile(path, read(path), ts.ScriptTarget.Latest, true);
+  const service = source.statements.find(
+    (node) => ts.isClassDeclaration(node) && node.name?.text === 'BaileysStartupService',
+  );
+  const isLiteral = (node) =>
+    node && (ts.isNumericLiteral(node) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind));
+  const members = service.members.filter(
+    (node) =>
+      (ts.isPropertyDeclaration(node) && isLiteral(node.initializer)) ||
+      (ts.isMethodDeclaration(node) && node.name.getText(source) === 'connectionUpdate'),
+  );
+  const js = ts.transpileModule(
+    `class BaileysStartupService { ${members.map((node) => node.getText(source)).join('\n')} }
+     module.exports = BaileysStartupService;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+  ).outputText;
+  const effects = [];
+  const timers = [];
+  const sandbox = {
+    module: { exports: {} },
+    DisconnectReason,
+    Events: { STATUS_INSTANCE: 'status.instance', CONNECTION_UPDATE: 'connection.update' },
+    setTimeout: (run, ms) => timers.push({ run, ms }),
+  };
+  vm.runInNewContext(js, sandbox, { timeout: 5000 });
+  const instance = new sandbox.module.exports();
+  Object.assign(instance, {
+    logger: new quietLogger(),
+    instanceId: 'isolated-connection-test',
+    instance: { name: 'numero_a', wuid, qrcode: { count: qrCount }, authState: { state: { creds } } },
+    configService: { get: () => ({ ENABLED: false }) },
+    sendDataWebhook: () => {},
+    profilePicture: async () => ({ profilePictureUrl: null }),
+    getProfileName: async () => 'Numero A',
+    prismaRepository: { instance: { update: async () => {} } },
+    eventEmitter: { emit: (event) => effects.push(event) },
+    client: { user: { id: '1:1@s.whatsapp.net' }, ws: { close: () => {} }, end: () => {} },
+    connectToWhatsapp: async () => effects.push('connect'),
+  });
+  return {
+    instance,
+    effects,
+    timers,
+    update: (connection) => instance.connectionUpdate({ connection }),
+    close: (statusCode) =>
+      instance.connectionUpdate({
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode } }, date: new Date() },
+      }),
+    retry: () => timers.shift().run(),
+  };
+}
+
+test('S3: a paired number that closes with 408 reconnects and is not logged out', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net', qrCount: 1 });
+  await number.close(408);
+  assert.deepEqual(number.effects, [], 'nothing asks for the session to be erased');
+  assert.deepEqual(
+    number.timers.map(({ ms }) => ms),
+    [3000],
+  );
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect']);
+});
+
+test('S3: a paired number loaded after a restart retries when its first connection fails', async () => {
+  const number = connection({ creds: PAIRED });
+  await number.close(408);
+  assert.equal(number.timers.length, 1, 'a retry is scheduled');
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect']);
+});
+
+test('S3: an instance that never paired stays closed when the QR attempts end with 408', async () => {
+  // A wuid can be left over from a number logged out earlier in the same process.
+  for (const wuid of [undefined, '1@s.whatsapp.net']) {
+    for (const creds of [{}, NEVER_PAIRED]) {
+      const number = connection({ creds, wuid, qrCount: 5 });
+      await number.close(408);
+      assert.deepEqual(number.effects, ['logout.instance']);
+      assert.equal(number.timers.length, 0, 'no new QR cycle');
+    }
+  }
+});
+
+test('S3: 401, 402, 403 and 406 still log a paired number out', async () => {
+  for (const code of [401, 402, 403, 406]) {
+    const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    await number.close(code);
+    assert.deepEqual(number.effects, ['logout.instance'], `${code} logs out`);
+    assert.equal(number.timers.length, 0, `${code} does not reconnect`);
+  }
+});
+
+test('S3: retries back off up to 60 s during an outage and start over after an open', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const delays = [];
+  for (let n = 0; n < 7; n++) {
+    await number.close(408);
+    delays.push(number.timers[0].ms);
+    await number.retry();
+    await number.update('connecting');
+  }
+  assert.deepEqual(delays, [3000, 6000, 12000, 24000, 48000, 60000, 60000]);
+  assert.ok(!number.effects.includes('logout.instance'));
+  await number.update('open');
+  await number.close(408);
+  assert.equal(number.timers[0].ms, 3000);
+});
+
+test('S3: a pending retry gives way to a manual connect or logout', async () => {
+  const connected = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await connected.close(408);
+  await connected.update('connecting');
+  await connected.update('open');
+  await connected.retry();
+  assert.deepEqual(connected.effects, [], 'no second socket');
+
+  const loggedOut = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await loggedOut.close(408);
+  loggedOut.instance.endSession = true; // set by logoutInstance()
+  await loggedOut.retry();
+  assert.deepEqual(loggedOut.effects, [], 'no connection after a logout');
 });
 
 // ---------------------------------------------------------------- S1

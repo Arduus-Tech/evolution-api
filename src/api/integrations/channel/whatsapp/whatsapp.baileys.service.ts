@@ -265,6 +265,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
   private _lastStream515At = 0;
+  private reconnectAttempts = 0; // Reconnections scheduled since the connection last opened
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -501,18 +502,18 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      // 408 = request timeout — added per #2501 to avoid reconnect loops on
-      // transient network drops where the server returned a 408 in the close.
-      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406, 408];
+      // `account` is written only when a pairing completes, by QR or by code. `me` is also
+      // set by a pairing code nobody accepted, and `wuid` is empty until the first open.
+      const isPaired = !!this.instance.authState?.state?.creds?.account;
+      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
+      // Baileys closes with 408 when the QR codes run out, where reconnecting would only
+      // start a new QR cycle (#2501), and also when the network drops. On a paired number
+      // it can only be the network: the session is still valid and must not be erased.
+      if (!isPaired) codesToNotReconnect.push(DisconnectReason.timedOut);
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
       // This prevents infinite loop that blocks QR code generation
       const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
-
-      if (isInitialConnection) {
-        this.logger.info('Initial connection closed, waiting for QR code generation...');
-        return;
-      }
 
       // If a stream:error 515 (Baileys' "restart needed" handshake) just fired,
       // a follow-up loggedOut is the expected restart signal — not an actual
@@ -520,6 +521,12 @@ export class BaileysStartupService extends ChannelStartupService {
       const recentStream515 = Date.now() - this._lastStream515At < BaileysStartupService.STREAM_515_RECONNECT_GRACE_MS;
       const shouldReconnect =
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
+
+      // A paired number loaded after a restart also looks initial, but it has no QR to wait for.
+      if (isInitialConnection && !(isPaired && shouldReconnect)) {
+        this.logger.info('Initial connection closed, waiting for QR code generation...');
+        return;
+      }
 
       this.logger.info({
         message: 'Connection closed, evaluating reconnection',
@@ -529,11 +536,16 @@ export class BaileysStartupService extends ChannelStartupService {
       });
 
       if (shouldReconnect) {
-        // Add 3 second delay before reconnection to prevent rapid reconnection loops
-        this.logger.info('Reconnecting in 3 seconds...');
+        // Wait 3 seconds, doubling up to 60 while the connection does not open, so that a
+        // long network outage does not become a rapid reconnection loop
+        const delayMs = Math.min(3000 * 2 ** this.reconnectAttempts, 60_000);
+        this.reconnectAttempts++;
+        this.logger.info(`Reconnecting in ${delayMs / 1000} seconds...`);
         setTimeout(async () => {
+          // Someone may have connected or logged out by hand during the wait
+          if (this.stateConnection.state !== 'close' || this.endSession) return;
           await this.connectToWhatsapp(this.phoneNumber);
-        }, 3000);
+        }, delayMs);
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -575,6 +587,7 @@ export class BaileysStartupService extends ChannelStartupService {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;
       }
+      this.reconnectAttempts = 0;
       this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
       try {
         const profilePic = await this.profilePicture(this.instance.wuid);
