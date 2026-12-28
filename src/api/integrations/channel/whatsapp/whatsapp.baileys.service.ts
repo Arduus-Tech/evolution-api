@@ -1647,11 +1647,12 @@ export class BaileysStartupService extends ChannelStartupService {
 
             if (isMedia) {
               if (this.configService.get<S3>('S3').ENABLE) {
-                try {
+                // `break upload` skips only the upload, as a failed one does: a return would leave the
+                // handler, and neither this message nor the rest of the batch would reach the webhook.
+                upload: try {
                   if (isVideo && !this.configService.get<S3>('S3').SAVE_VIDEO) {
                     this.logger.warn('Video upload is disabled. Skipping video upload.');
-                    // Skip video upload by returning early from this block
-                    return;
+                    break upload;
                   }
 
                   const message: any = received;
@@ -1666,7 +1667,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
                     if (!media) {
                       this.logger.verbose('No valid media to upload (messageContextInfo only), skipping MinIO');
-                      return;
+                      break upload;
                     }
 
                     const { buffer, mediaType, fileName, size } = media;

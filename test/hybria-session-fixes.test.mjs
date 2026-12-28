@@ -753,10 +753,18 @@ test('R2: an instance that never paired and closes before any QR stays quiet', a
   }
 });
 
+const { MessageSubtype, TypeMediaMessage } = loadTs('src/api/types/wa.types.ts', {});
+const { hasValidMediaContent } = loadMembers(
+  'src/api/services/channel.service.ts',
+  'ChannelStartupService',
+  ['hasValidMediaContent'],
+  {},
+).prototype;
+
 // Run the real message handlers of the service. `saved` are the rows the database accepted and
 // `webhooks` what was sent out. Like the real client, the fake one refuses a message without a
 // type, and refuses the whole block when it is one of many.
-function messaging({ stored = null, chats = [], refuse = () => false } = {}) {
+function messaging({ stored = null, chats = [], refuse = () => false, s3 } = {}) {
   const saved = [];
   const updates = [];
   const webhooks = [];
@@ -767,8 +775,9 @@ function messaging({ stored = null, chats = [], refuse = () => false } = {}) {
   const Service = loadMembers(
     'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts',
     'BaileysStartupService',
-    ['deserializeMessageBuffers', 'messageHandle', 'prepareMessage'],
+    ['deserializeMessageBuffers', 'getBase64FromMediaMessage', 'messageHandle', 'prepareMessage'],
     {
+      BadRequestException: Error,
       Buffer,
       Events: {
         CHATS_UPSERT: 'chats.upsert',
@@ -777,14 +786,25 @@ function messaging({ stored = null, chats = [], refuse = () => false } = {}) {
         MESSAGES_UPSERT: 'messages.upsert',
       },
       Long,
+      MessageSubtype,
+      TypeMediaMessage,
       Uint8Array,
       chatbotController: { emit: async () => {} },
       chatwootImport: { getRepositoryMessagesCache: () => undefined },
       console: { log: () => {} },
+      downloadMediaMessage: async () => Buffer.from('media'),
       getContentType,
       getDevice,
       isJidNewsletter,
+      join: (...parts) => parts.join('/'),
+      mimeTypes: { extension: () => 'bin', lookup: () => 'application/octet-stream' },
+      P: () => silent,
       proto,
+      s3Service: {
+        uploadFile: async () => {
+          throw new Error('storage unreachable');
+        },
+      },
       saveOnWhatsappCache: async () => {},
       sendTelemetry: () => {},
       status: { 0: 'ERROR', 1: 'PENDING', 2: 'SERVER_ACK', 3: 'DELIVERY_ACK', 4: 'READ', 5: 'PLAYED' },
@@ -795,7 +815,11 @@ function messaging({ stored = null, chats = [], refuse = () => false } = {}) {
     logger: silent,
     instanceId: 'id',
     instance: { id: 'id', name: 'numero_a' },
-    configService: { get: () => ({ ENABLED: false, ENABLE: false, SAVE_DATA: saveData }) },
+    configService: {
+      get: (name) => ({ ENABLED: false, ENABLE: false, SAVE_DATA: saveData, ...(name === 'S3' && s3) }),
+    },
+    hasValidMediaContent,
+    client: {},
     localSettings: {},
     localWebhook: {},
     baileysCache: { get: async () => undefined, set: async () => {} },
@@ -885,6 +909,33 @@ test('R1: a history block with a message of unknown type is saved and announced'
     ['first', 'unknown', 'last'],
   );
   assert.equal(number.sent('messages.set')[0]?.length, 3);
+});
+
+// Both messages of a batch, as they reach the webhook when the storage refuses every upload
+async function deliveredWithMedia(media, s3) {
+  const number = messaging({ s3: { ENABLE: true, SAVE_VIDEO: true, ...s3 } });
+  const messages = [incoming('media', media), incoming('last', { conversation: 'oi' })];
+  await number.receive('messages.upsert', { messages, type: 'notify' });
+  const delivered = number.sent('messages.upsert');
+  assert.deepEqual(
+    delivered.map(({ key }) => key.id),
+    ['media', 'last'],
+  );
+  assert.ok(!('mediaUrl' in delivered[0].message));
+  return delivered;
+}
+
+test('R1: a media message with nothing to download is delivered, and so is the next one', async () => {
+  const nothing = { documentWithCaptionMessage: { message: { messageContextInfo: {} } } };
+  const failing = { documentWithCaptionMessage: { message: {} } };
+  assert.deepEqual(await deliveredWithMedia(nothing), await deliveredWithMedia(failing), 'as when the upload fails');
+});
+
+test('R1: with video upload off a video is delivered, and so is the next message', async () => {
+  const video = () => ({ videoMessage: { mimetype: 'video/mp4', caption: 'oi' } });
+  const delivered = await deliveredWithMedia(video(), { SAVE_VIDEO: false });
+  assert.deepEqual(delivered[0].message, video());
+  assert.deepEqual(delivered, await deliveredWithMedia(video()), 'as when the upload fails');
 });
 
 test('R3: a device error reaches the webhook with the device suffix and the domain', async () => {
