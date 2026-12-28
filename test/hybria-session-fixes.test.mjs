@@ -239,7 +239,7 @@ function loadMembers(path, className, names, globals) {
 
 const silent = new quietLogger();
 const configService = {
-  get: () => ({ ENABLED: false, REDIS: { ENABLED: false }, SAVE_DATA: { INSTANCE: true } }),
+  get: () => ({ ENABLED: false, REDIS: { ENABLED: false }, SAVE_DATA: { INSTANCE: true }, CONNECTION: {} }),
 };
 
 // Run the real connection code of the service, the real session store, the real logout and
@@ -249,21 +249,29 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const effects = [];
   const timers = [];
   const sockets = [];
-  const database = { up: true, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
+  // `failingReads` is how many of the next reads of the session fail while the rest works
+  const database = { up: true, failingReads: 0, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
   const query = (run) => async (args) => {
     if (!database.up) throw new Error('database unreachable');
     return run(args);
   };
   const prismaRepository = {
     session: {
-      findUnique: query(() => database.session),
+      findUnique: query(() => {
+        if (database.failingReads > 0 && database.failingReads--) throw new Error('connection reset');
+        return database.session;
+      }),
       findFirst: query(() => database.session),
       create: query(({ data }) => (database.session = { creds: data.creds })),
       update: query(({ data }) => (database.session = { creds: data.creds })),
       delete: query(() => (database.session = null)),
       deleteMany: query(() => (database.session = null)),
     },
-    instance: { findFirst: query(() => ({ id: 'id' })), update: query(() => ({ id: 'id' })) },
+    instance: {
+      findFirst: query(() => ({ id: 'id' })),
+      findMany: query(() => [{ id: 'id', name: 'numero_a', connectionStatus: 'open' }]),
+      update: query(() => ({ id: 'id' })),
+    },
   };
   const { default: useMultiFileAuthStatePrisma } = loadTs('src/utils/use-multi-file-auth-state-prisma.ts', {
     '@api/server.module': { prismaRepository },
@@ -335,6 +343,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
   Object.assign(instance, {
     logger: silent,
     instanceId: 'id',
+    setInstance: () => {},
     instance: { id: 'id', name: 'numero_a', wuid, qrcode: { count: qrCount }, authState: { state: { creds } } },
     stateConnection: { state: 'open' },
     eventProcessingQueue: Promise.resolve(),
@@ -359,8 +368,15 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const Monitor = loadMembers(
     'src/api/services/monitor.service.ts',
     'WAMonitoringService',
-    ['removeInstance', 'cleaningUp'],
-    { Events: {}, INSTANCE_DIR: 'instances', join: () => 'unused', rmSync: () => {} },
+    ['removeInstance', 'cleaningUp', 'loadInstance', 'loadInstancesFromDatabasePostgres', 'setInstance'],
+    {
+      Events: {},
+      INSTANCE_DIR: 'instances',
+      Integration: {},
+      channelController: { init: () => instance },
+      join: () => 'unused',
+      rmSync: () => {},
+    },
   );
   const monitor = Object.assign(new Monitor(), {
     logger: silent,
@@ -400,6 +416,15 @@ function connection({ creds, wuid, qrCount = 0 }) {
     // Let every pending retry fire, if any is left
     elapse: async () => {
       for (const { run } of timers.splice(0)) await run();
+    },
+    loadSession: () => useMultiFileAuthStatePrisma('id', {}),
+    // Start the server again: nothing in memory, and the real monitor loads the saved instances
+    restart: async () => {
+      delete waInstances.numero_a;
+      instance.instance.authState = undefined;
+      instance.stateConnection = { state: 'close' };
+      await monitor.loadInstance();
+      await tick();
     },
     isOnline: () => sockets.slice(1).some((socket) => !socket.ended),
   });
@@ -507,12 +532,12 @@ test('S3: a retry that could not read the session does not turn the next 408 int
   number.database.up = false;
   await number.retry();
   number.database.up = true;
-  assert.equal(number.instance.instance.authState.state.creds.account, undefined, 'blank credentials in memory');
+  assert.deepEqual(number.effects, [], 'no socket without the credentials');
   await number.close(408);
   await tick();
   assert.equal(number.database.session, saved, 'the saved session is kept');
   await number.retry();
-  assert.deepEqual(number.effects, ['connect', 'connect']);
+  assert.deepEqual(number.effects, ['connect']);
   assert.ok(number.instance.instance.authState.state.creds.account, 'and used again');
 });
 
@@ -892,4 +917,70 @@ test('R3: a receipt from the contact still finds its chat', async () => {
   await number.receive('messages.update', [{ key, update: { status: 3 } }]);
   assert.equal(number.sent('messages.update')[0]?.remoteJid, '1@lid');
   assert.equal(number.sent('chats.upsert')[0]?.[0].remoteJid, '1@lid');
+});
+
+test('R4: a failed read of the saved session does not replace it with a blank one', async () => {
+  const number = connection({ creds: PAIRED });
+  const saved = number.database.session;
+  number.database.failingReads = 1;
+  await assert.rejects(number.loadSession());
+  assert.equal(number.database.session, saved);
+  const { state } = await number.loadSession();
+  assert.equal(state.creds.account.details, PAIRED.account.details, 'the next read finds it');
+});
+
+test('R4: a paired number whose retry cannot read the session tries again later', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const saved = number.database.session;
+  await number.close(428);
+  number.database.failingReads = 1;
+  await number.retry();
+  assert.deepEqual(number.effects, [], 'no socket');
+  assert.equal(number.database.session, saved, 'the session is kept');
+  assert.equal(number.timers.length, 1, 'another retry is pending');
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect']);
+  assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
+});
+
+test('R4: a paired number whose retry loads blank credentials opens no socket', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.close(428);
+  number.database.session = { creds: JSON.stringify('{}') };
+  await number.retry();
+  assert.deepEqual(number.effects, []);
+  assert.equal(number.timers.length, 1, 'another retry is pending');
+});
+
+test('R4: an instance without a saved session still starts blank and can pair', async () => {
+  const number = connection({ creds: {} });
+  number.database.session = null;
+  await number.instance.connectToWhatsapp();
+  assert.deepEqual(number.effects, ['connect']);
+  assert.equal(number.database.session?.creds, JSON.stringify('{}'), 'blank credentials are saved');
+});
+
+test('R4: a number whose session cannot be read at startup is kept and retried', async () => {
+  const number = connection({ creds: PAIRED });
+  const saved = number.database.session;
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  number.database.failingReads = 2;
+  await number.restart();
+  process.off('unhandledRejection', onUnhandled);
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(number.effects, [], 'no socket');
+  assert.equal(number.database.session, saved, 'the session is kept');
+  const { instance } = await number.api.connectionState({ instanceName: 'numero_a' });
+  assert.equal(instance.state, 'close', 'the API still knows the instance');
+
+  const delays = [];
+  while (number.timers.length) {
+    delays.push(number.timers[0].ms);
+    await number.retry();
+  }
+  assert.deepEqual(delays, [3000, 6000], 'same back-off as any other retry');
+  assert.deepEqual(number.effects, ['connect']);
+  assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
 });

@@ -301,7 +301,14 @@ export class WAMonitoringService {
       this.logger.info(
         `Auto-connecting instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus})`,
       );
-      await instance.connectToWhatsapp();
+      try {
+        await instance.connectToWhatsapp();
+      } catch (error) {
+        // Without a socket no close event will schedule a retry, and an instance left out of
+        // waInstances does not exist for the API: keep it and let it retry on its own.
+        if (!('scheduleReconnect' in instance)) throw error;
+        instance.scheduleReconnect();
+      }
     } else {
       this.logger.info(
         `Skipping auto-connect for instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus || 'close'})`,

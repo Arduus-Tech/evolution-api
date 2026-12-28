@@ -267,7 +267,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private _lastStream515At = 0;
   private reconnectAttempts = 0; // Reconnections scheduled since the connection last opened
   private reconnectTimer?: NodeJS.Timeout; // Kept while its attempt runs; unset once cancelled
-  // Outlives `authState`, which a retry replaces with blank credentials when the read fails
+  // Outlives `authState`: a retry that loads blank credentials for a paired number is refused
   private isPaired = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
@@ -377,7 +377,7 @@ export class BaileysStartupService extends ChannelStartupService {
     this.isPaired = false;
   }
 
-  private scheduleReconnect() {
+  public scheduleReconnect() {
     // Wait 3 seconds, doubling up to 60 while the connection does not open, so that a
     // long network outage does not become a rapid reconnection loop
     const delayMs = Math.min(3000 * 2 ** this.reconnectAttempts, 60_000);
@@ -751,7 +751,13 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
-    this.instance.authState = await this.defineAuthState();
+    const authState = await this.defineAuthState();
+    // A socket with blank credentials would log a paired number in as a new device, ask for QR
+    // codes nobody scans and stop reconnecting. Throwing leaves it to the next retry.
+    if (this.isPaired && !authState?.state?.creds?.account) {
+      throw new Error('The saved session of a paired number came back without its credentials');
+    }
+    this.instance.authState = authState;
 
     if (number) {
       this.phoneNumber = number;

@@ -44,15 +44,12 @@ export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
   }
 }
 
+// null means that no session is saved. A failed read throws: taken for "no session", it would
+// make the caller save blank credentials over the paired ones once the database answers again.
 export async function getAuthKey(sessionId: string): Promise<any> {
-  try {
-    const register = await keyExists(sessionId);
-    if (!register) return null;
-    const auth = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
-    return JSON.parse(auth?.creds);
-  } catch {
-    return null;
-  }
+  const auth = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
+  if (!auth) return null;
+  return JSON.parse(auth.creds);
 }
 
 async function deleteAuthKey(sessionId: string): Promise<any> {
@@ -123,7 +120,8 @@ export default async function useMultiFileAuthStatePrisma(
 
       const parsedData = JSON.parse(rawData, BufferJSON.reviver);
       return parsedData;
-    } catch {
+    } catch (error) {
+      if (key === 'creds') throw error;
       return null;
     }
   }
