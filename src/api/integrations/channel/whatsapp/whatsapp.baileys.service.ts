@@ -568,8 +568,9 @@ export class BaileysStartupService extends ChannelStartupService {
       const shouldReconnect =
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
 
-      // A paired number loaded after a restart also looks initial, but it has no QR to wait for.
-      if (isInitialConnection && !(this.isPaired && shouldReconnect)) {
+      // A paired number loaded after a restart also looks initial, but it has no QR to wait for:
+      // it retries, or, when WhatsApp ended the session, logs out so that a new QR can be asked for.
+      if (isInitialConnection && !this.isPaired) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
         return;
       }

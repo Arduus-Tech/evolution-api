@@ -680,6 +680,55 @@ test('S1 + 9ea7c0e: /instance/create still takes the new name from the body', as
 
 // ---------------------------------------------------------------- R (regressions against 2.3.7)
 
+// What the outside is told when the connection changes, in order, beside `effects`.
+function announcements(number) {
+  const webhooks = [];
+  const rows = [];
+  number.instance.sendDataWebhook = (event, data) => webhooks.push({ event, ...data });
+  const { instance } = number.instance.prismaRepository;
+  const update = instance.update;
+  instance.update = async (args) => {
+    rows.push(args.data);
+    return update(args);
+  };
+  return { webhooks, rows };
+}
+
+test('R2: a paired number refused on its first connection after a restart is logged out', async () => {
+  for (const code of [401, 402, 403, 406]) {
+    const number = connection({ creds: PAIRED });
+    const { webhooks, rows } = announcements(number);
+    await number.close(code);
+    await tick();
+    assert.deepEqual(number.effects, ['logout.instance'], `${code} logs out`);
+    assert.equal(number.timers.length, 0, `${code} does not reconnect`);
+    const status = webhooks.find(({ event }) => event === 'status.instance');
+    assert.equal(status?.status, 'closed');
+    assert.equal(status.disconnectionReasonCode, code);
+    const update = webhooks.find(({ event }) => event === 'connection.update');
+    assert.equal(update?.state, 'close');
+    assert.equal(update.statusReason, code);
+    assert.equal(rows[0].connectionStatus, 'close');
+    assert.equal(rows[0].disconnectionReasonCode, code);
+
+    assert.equal(number.database.session, null, 'the refused session is erased');
+    await number.instance.connectToWhatsapp();
+    const { creds } = number.instance.instance.authState.state;
+    assert.equal(creds.account, undefined, 'the next connect starts a new pairing');
+  }
+});
+
+test('R2: an instance that never paired and closes before any QR stays quiet', async () => {
+  for (const creds of [{}, NEVER_PAIRED]) {
+    for (const code of [401, 408, 500]) {
+      const number = connection({ creds });
+      const { webhooks, rows } = announcements(number);
+      await number.close(code);
+      assert.deepEqual([number.effects, number.timers, webhooks, rows], [[], [], [], []], `${code}`);
+    }
+  }
+});
+
 // Run the real message handlers of the service. `saved` are the rows the database accepted and
 // `webhooks` what was sent out. Like the real client, the fake one refuses a message without a
 // type, and refuses the whole block when it is one of many.
