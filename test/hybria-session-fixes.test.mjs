@@ -984,6 +984,32 @@ test('R4: a number whose session cannot be read at startup is kept and retried',
   assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
 });
 
+test('R4: an API logout whose read of the session fails still erases it and closes the row', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const { rows } = announcements(number);
+  number.database.failingReads = 1;
+  const { status } = await number.api.logout({ instanceName: 'numero_a' });
+  assert.equal(status, 'SUCCESS');
+  assert.equal(number.database.failingReads, 0, 'the read did fail');
+  assert.equal(number.database.session, null, 'no session left for the next restart');
+  assert.deepEqual(
+    rows.map(({ connectionStatus }) => connectionStatus),
+    ['close'],
+  );
+});
+
+test('R4: an API logout whose read of the session fails still drops the signal keys in Redis', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const redis = new Map([['id', 'signal keys']]);
+  const config = { ...configService.get(), REDIS: { ENABLED: true, SAVE_INSTANCES: false } };
+  number.instance.configService = { get: () => config };
+  number.instance.cache = { delete: async (key) => redis.delete(key) };
+  number.database.failingReads = 1;
+  await number.api.logout({ instanceName: 'numero_a' });
+  assert.equal(redis.size, 0);
+  assert.equal(number.database.session, null);
+});
+
 // The real version lookup. `cache` is what Redis does and `online` whether the internet answers.
 // Limits run out at once; `waited` adds them up, so it is how long a stuck lookup would take.
 function versionLookup({ cache, online }) {

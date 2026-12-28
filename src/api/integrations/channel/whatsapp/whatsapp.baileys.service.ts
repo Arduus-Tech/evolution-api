@@ -345,9 +345,17 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (db.SAVE_DATA.INSTANCE) {
-      const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
+      try {
+        const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
 
-      await authState.removeCreds();
+        await authState.removeCreds();
+      } catch (error) {
+        // The load reads the credentials and throws when that fails. The logout does not need them:
+        // stopping here would leave the session saved, and the number would return on a restart.
+        this.logger.warn(`logoutInstance: session not loaded (${(error as Error)?.message}), erasing it anyway`);
+        // removeCreds would also have dropped the signal keys, which must not outlive the session
+        if (cache?.REDIS.ENABLED) await this.cache.delete(this.instance.id);
+      }
     }
 
     const sessionExists = await this.prismaRepository.session.findFirst({ where: { sessionId: this.instanceId } });
