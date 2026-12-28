@@ -1813,6 +1813,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
       for await (const { key, update } of args) {
         const keyAny = key as any;
+        // The webhook carries the addresses as Baileys gave them: the device suffix is what tells
+        // an error on one linked device from an error of the contact. Only the lookups use the cut one.
+        const { remoteJid: receivedRemoteJid, participant: receivedParticipant } = keyAny;
         if (keyAny.remoteJid) {
           keyAny.remoteJid = keyAny.remoteJid.replace(/:.*$/, '');
         }
@@ -1821,7 +1824,6 @@ export class BaileysStartupService extends ChannelStartupService {
         }
 
         const normalizedRemoteJid = keyAny.remoteJid;
-        const normalizedParticipant = keyAny.participant;
 
         if (settings?.groupsIgnore && normalizedRemoteJid?.includes('@g.us')) {
           continue;
@@ -1874,9 +1876,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
           const message: any = {
             keyId: key.id,
-            remoteJid: normalizedRemoteJid,
+            remoteJid: receivedRemoteJid,
             fromMe: key.fromMe,
-            participant: normalizedParticipant,
+            participant: receivedParticipant,
             status: status[update.status] ?? 'SERVER_ACK',
             pollUpdates,
             instanceId: this.instanceId,
@@ -1996,11 +1998,11 @@ export class BaileysStartupService extends ChannelStartupService {
           }
 
           const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
+            where: { instanceId: this.instanceId, remoteJid: normalizedRemoteJid },
           });
 
           if (existingChat) {
-            const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
+            const chatToInsert = { remoteJid: normalizedRemoteJid, instanceId: this.instanceId, unreadMessages: 0 };
 
             this.sendDataWebhook(Events.CHATS_UPSERT, [chatToInsert]);
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {

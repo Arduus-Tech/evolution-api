@@ -862,3 +862,34 @@ test('R1: a history block with a message of unknown type is saved and announced'
   );
   assert.equal(number.sent('messages.set')[0]?.length, 3);
 });
+
+test('R3: a device error reaches the webhook with the device suffix and the domain', async () => {
+  const stored = { id: 'row', key: { id: 'sent', remoteJid: '1@lid', fromMe: true }, status: 'SERVER_ACK' };
+  const number = messaging({ stored });
+  const key = { id: 'sent', remoteJid: '1:7@lid', fromMe: true, participant: '2:3@lid' };
+  await number.receive('messages.update', [{ key, update: { status: 0 } }]);
+  const expected = {
+    keyId: 'sent',
+    remoteJid: '1:7@lid',
+    fromMe: true,
+    participant: '2:3@lid',
+    status: 'ERROR',
+    pollUpdates: undefined,
+    instanceId: 'id',
+    messageId: 'row',
+  };
+  assert.deepEqual(number.sent('messages.update'), [expected]);
+  assert.deepEqual(
+    number.updates.map((row) => ({ ...row })),
+    [expected],
+  );
+});
+
+test('R3: a receipt from the contact still finds its chat', async () => {
+  const stored = { id: 'row', key: { id: 'sent', remoteJid: '1@lid', fromMe: true }, status: 'SERVER_ACK' };
+  const number = messaging({ stored, chats: [{ id: 'chat', remoteJid: '1@lid' }] });
+  const key = { id: 'sent', remoteJid: '1@lid', fromMe: true };
+  await number.receive('messages.update', [{ key, update: { status: 3 } }]);
+  assert.equal(number.sent('messages.update')[0]?.remoteJid, '1@lid');
+  assert.equal(number.sent('chats.upsert')[0]?.[0].remoteJid, '1@lid');
+});
