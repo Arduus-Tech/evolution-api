@@ -34,7 +34,7 @@ const quietLogger = class {
 };
 
 // Transpile one TypeScript module to CommonJS and evaluate it with the given module stubs.
-function loadTs(path, stubs, source = read(path)) {
+function loadTs(path, stubs, source = read(path), globals = {}) {
   const js = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -43,9 +43,8 @@ function loadTs(path, stubs, source = read(path)) {
     if (name in stubs) return stubs[name];
     return require(name);
   };
-  vm.runInNewContext(js, { module, exports: module.exports, require: localRequire, console, setTimeout }, {
-    timeout: 5000,
-  });
+  const sandbox = { module, exports: module.exports, require: localRequire, console, setTimeout, ...globals };
+  vm.runInNewContext(js, sandbox, { timeout: 5000 });
   return module.exports;
 }
 
@@ -983,4 +982,83 @@ test('R4: a number whose session cannot be read at startup is kept and retried',
   assert.deepEqual(delays, [3000, 6000], 'same back-off as any other retry');
   assert.deepEqual(number.effects, ['connect']);
   assert.ok(number.instance.instance.authState.state.creds.account, 'with the paired credentials');
+});
+
+// The real version lookup. `cache` is what Redis does and `online` whether the internet answers.
+// Limits run out at once; `waited` adds them up, so it is how long a stuck lookup would take.
+function versionLookup({ cache, online }) {
+  const lookup = { waited: 0, engines: 0, fetches: 0 };
+  const expire = (run, ms) => {
+    lookup.waited += ms;
+    setImmediate(run);
+  };
+  const never = () => new Promise(() => {});
+  const engine = { get: never, set: never, ...cache };
+  const { fetchLatestWaWebVersion } = loadTs(
+    'src/utils/fetchLatestWaWebVersion.ts',
+    {
+      axios: {
+        default: {
+          get: (_url, { signal }) => {
+            lookup.fetches++;
+            if (online) return Promise.resolve({ data: '"client_revision":222' });
+            return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+          },
+        },
+      },
+      baileys: {
+        DEFAULT_CONNECTION_CONFIG: { version: [2, 3000, 111] },
+        fetchLatestBaileysVersion: never,
+      },
+      '../api/services/cache.service': loadTs('src/api/services/cache.service.ts', {
+        '@config/logger.config': { Logger: quietLogger },
+      }),
+      '../cache/cacheengine': {
+        CacheEngine: class {
+          constructor() {
+            lookup.engines++;
+          }
+          getEngine() {
+            return engine;
+          }
+        },
+      },
+      '../config/env.config': { configService: { get: () => ({}) } },
+    },
+    undefined,
+    {
+      setTimeout: expire,
+      AbortSignal: {
+        timeout: (ms) => {
+          const controller = new AbortController();
+          expire(() => controller.abort(), ms);
+          return controller.signal;
+        },
+      },
+    },
+  );
+  lookup.run = async () => {
+    const stuck = new Promise((resolve) => setTimeout(resolve, 300, { version: ['no answer'] }));
+    return [...(await Promise.race([fetchLatestWaWebVersion({}), stuck])).version].join('.');
+  };
+  return lookup;
+}
+
+test('R5: with the cache and the internet down the version lookup falls back in time', async () => {
+  const lookup = versionLookup({ online: false });
+  assert.equal(await lookup.run(), '2.3000.111', 'the version Baileys ships');
+  assert.ok(lookup.waited < 8000, `answers in ${lookup.waited} ms, before a health check gives up`);
+});
+
+test('R5: with only the cache down the version still comes from WhatsApp', async () => {
+  const lookup = versionLookup({ online: true });
+  for (let n = 0; n < 3; n++) assert.equal(await lookup.run(), '2.3000.222');
+  assert.equal(lookup.engines, 1, 'repeated health checks do not open one cache client each');
+});
+
+test('R5: a healthy cache still answers without a fetch', async () => {
+  const cached = { version: [2, 3000, 333], isLatest: true };
+  const lookup = versionLookup({ cache: { get: async () => cached }, online: true });
+  assert.equal(await lookup.run(), '2.3000.333');
+  assert.equal(lookup.fetches, 0);
 });
