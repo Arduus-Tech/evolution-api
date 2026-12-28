@@ -272,6 +272,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private hasUnsavedCreds = false; // The credentials in memory are newer than the saved ones
   private lastCredsSave = 0; // Number of the latest save, so that an older one cannot answer for it
   private credsTimer?: NodeJS.Timeout;
+  private openTimer?: NodeJS.Timeout; // Runs until the WebSocket of the current attempt opens
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -406,8 +407,26 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  // When the upgrade to WebSocket is answered with an HTTP error and the server hangs up, Baileys
+  // never says that the connection closed, and only a close schedules a retry. Its own limit is 30
+  // seconds (connectTimeoutMs): twice that without an open or a close means that none will come.
+  // Once the WebSocket opens, Baileys ends by itself a login that stalls. A QR code comes after
+  // that, so this never cuts short someone who is pairing.
+  private limitOpening(client: WASocket) {
+    clearTimeout(this.openTimer);
+    const openTimer = setTimeout(() => {
+      client.end(new Boom('The WebSocket neither opened nor closed', { statusCode: DisconnectReason.timedOut }));
+    }, 60_000);
+    this.openTimer = openTimer;
+    client.ws.on('open', () => clearTimeout(openTimer));
+    client.ev.on('connection.update', ({ connection }) => {
+      if (connection === 'close') clearTimeout(openTimer);
+    });
+  }
+
   // The number was logged out or deleted: no retry may bring it back.
   public stopReconnecting() {
+    clearTimeout(this.openTimer);
     // A save repeated after the logout would write the erased session again
     clearTimeout(this.credsTimer);
     this.lastCredsSave++;
@@ -921,6 +940,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     this.eventHandler();
+    this.limitOpening(this.client);
 
     this.client.ws.on('CB:call', (packet) => {
       console.log('CB:call', packet);

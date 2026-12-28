@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 
+import { Boom } from '@hapi/boom';
 import { BufferJSON, DisconnectReason, getContentType, getDevice, isJidNewsletter, proto } from 'baileys';
 import EventEmitter2 from 'eventemitter2';
 import Long from 'long';
@@ -298,17 +299,36 @@ function connection({ creds, wuid, qrCount = 0 }) {
   });
   // `waits` are the pauses the server made while starting
   const waits = [];
-  const number = { effects, timers, waits, sockets, database, whileLoading: async () => {} };
+  // `upgradeRefused` is a server that answers the WebSocket upgrade with an HTTP error: the socket
+  // neither opens nor closes. Otherwise it opens at once.
+  const number = { effects, timers, waits, sockets, database, upgradeRefused: false, whileLoading: async () => {} };
 
   const makeSocket = () => {
     const socket = {
       user: { id: '1:1@s.whatsapp.net' },
       ended: false,
-      ws: { on: () => {}, close: () => {} },
-      ev: { process: (listener) => (socket.receive = listener) },
+      ws: {
+        on: (event, listener) => {
+          if (event === 'open' && !number.upgradeRefused) listener();
+        },
+        close: () => {},
+      },
+      ev: {
+        process: (listener) => (socket.receive = listener),
+        on: (event, listener) => (socket.announce = listener),
+      },
       logout: async () => {},
       end: () => (socket.ended = true),
+      // What Baileys does when the connection ends, whoever ended it
+      closeWith: async (error) => {
+        if (socket.ended) return;
+        socket.ended = true;
+        const update = { connection: 'close', lastDisconnect: { error, date: new Date() } };
+        socket.announce?.(update);
+        await socket.receive({ 'connection.update': update });
+      },
     };
+    if (number.upgradeRefused) socket.end = socket.closeWith;
     sockets.push(socket);
     return socket;
   };
@@ -322,6 +342,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
       'createClient',
       'defineAuthState',
       'eventHandler',
+      'limitOpening',
       'logoutClosedInstance',
       'logoutInstance',
       'saveCreds',
@@ -329,6 +350,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
       'stopReconnecting',
     ],
     {
+      Boom,
       DisconnectReason,
       Events: { STATUS_INSTANCE: 'status.instance', CONNECTION_UPDATE: 'connection.update' },
       InternalServerErrorException: Error,
@@ -1258,6 +1280,72 @@ test('T4: a deleted message reaches the webhook with its key as Baileys gave it'
     assert.deepEqual(number.sent('messages.delete'), [{ ...key, status: 'DELETED' }]);
     assert.equal(number.updates[0].messageId, 'row', 'the stored message is still found');
   }
+});
+
+// An attempt whose upgrade was refused, as the outside sees it: 'connecting' and nothing else
+async function stuck(creds = PAIRED) {
+  const number = connection({ creds });
+  number.instance.stateConnection = { state: 'close' };
+  number.upgradeRefused = true;
+  await number.instance.connectToWhatsapp();
+  await number.sockets.at(-1).receive({ 'connection.update': { connection: 'connecting' } });
+  await number.instance.eventProcessingQueue;
+  return number;
+}
+
+test('T5: a connection that neither opens nor closes is ended and tried again', async () => {
+  const number = await stuck();
+  assert.deepEqual(
+    number.timers.map(({ ms }) => ms),
+    [60_000],
+    'twice the limit of the library',
+  );
+  await number.retry();
+  await number.instance.eventProcessingQueue;
+  assert.ok(number.sockets.at(-1).ended);
+  const { instance } = await number.api.connectionState({ instanceName: 'numero_a' });
+  assert.equal(instance.state, 'close');
+  assert.deepEqual(
+    number.timers.map(({ ms }) => ms),
+    [3000],
+    'only the retry is left',
+  );
+  number.upgradeRefused = false;
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect', 'connect'], 'and no logout');
+  assert.equal(number.timers.length, 0, 'an open WebSocket has no limit');
+});
+
+test('T5: an attempt that closes by itself or is logged out or deleted leaves no limit behind', async () => {
+  const closed = await stuck();
+  await closed.sockets.at(-1).closeWith(new Boom('refused', { statusCode: 428 }));
+  await closed.instance.eventProcessingQueue;
+  assert.deepEqual(
+    closed.timers.map(({ ms }) => ms),
+    [3000],
+    'only the retry',
+  );
+  for (const action of ['logout', 'deleteInstance']) {
+    const number = await stuck();
+    await number.api[action]({ instanceName: 'numero_a' });
+    await tick();
+    assert.equal(number.timers.length, 0, action);
+  }
+});
+
+test('T5: nothing runs against someone who is pairing by QR code', async () => {
+  const number = connection({ creds: {} });
+  await number.instance.connectToWhatsapp();
+  assert.equal(number.timers.length, 0, 'the limit ended when the WebSocket opened, before any QR');
+});
+
+test('T5: an instance that never paired and gets stuck is free to ask for a QR again', async () => {
+  const number = await stuck({});
+  await number.retry();
+  await number.instance.eventProcessingQueue;
+  const { instance } = await number.api.connectionState({ instanceName: 'numero_a' });
+  assert.equal(instance.state, 'close', "'connecting' would refuse a new connect");
+  assert.equal(number.timers.length, 0);
 });
 
 // The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with
