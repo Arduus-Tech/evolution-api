@@ -396,6 +396,9 @@ export class WAMonitoringService {
   private removeInstance() {
     this.eventEmitter.on('remove.instance', async (instanceName: string) => {
       try {
+        // First, while the instance is still reachable: a pending retry would outlive it
+        this.waInstances[instanceName]?.stopReconnecting?.();
+
         await this.waInstances[instanceName]?.sendDataWebhook(Events.REMOVE_INSTANCE, null);
 
         this.clearDelInstanceTime(instanceName);

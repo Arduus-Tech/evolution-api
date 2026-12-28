@@ -445,6 +445,8 @@ export class InstanceController {
     // Idempotente: se já está desconectada, retorna sucesso silenciosamente.
     // Evita falhar o fluxo de delete do painel, que sempre chama logout antes do delete.
     if (instance.state === 'close') {
+      // Only Baileys instances retry on their own and hold a session to erase
+      this.waMonitor.waInstances[instanceName]?.logoutClosedInstance?.();
       return { status: 'SUCCESS', error: false, response: { message: 'Instance was already disconnected' } };
     }
 

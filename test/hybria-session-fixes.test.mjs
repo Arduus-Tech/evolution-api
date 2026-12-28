@@ -11,6 +11,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 import { BufferJSON, DisconnectReason, proto } from 'baileys';
+import EventEmitter2 from 'eventemitter2';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
@@ -214,53 +215,180 @@ const PAIRED = { me: { id: 'paired' }, account: { details: 'signed at pairing' }
 // requestPairingCode() writes `me` before the phone accepts the code.
 const NEVER_PAIRED = { me: { id: 'asked for a pairing code', name: '~' } };
 
-// Run the real connectionUpdate() on a service whose transport and database are
-// stubbed. `effects` is what the outside sees; `timers` are the pending retries.
-function connection({ creds, wuid, qrCount = 0 }) {
-  const path = 'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts';
+// The named members of a class of the source, evaluated alone with `globals` in scope.
+// Fields that start with a literal always come along.
+function loadMembers(path, className, names, globals) {
   const source = ts.createSourceFile(path, read(path), ts.ScriptTarget.Latest, true);
-  const service = source.statements.find(
-    (node) => ts.isClassDeclaration(node) && node.name?.text === 'BaileysStartupService',
-  );
+  const service = source.statements.find((node) => ts.isClassDeclaration(node) && node.name?.text === className);
   const isLiteral = (node) =>
     node && (ts.isNumericLiteral(node) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind));
   const members = service.members.filter(
     (node) =>
-      (ts.isPropertyDeclaration(node) && isLiteral(node.initializer)) ||
-      (ts.isMethodDeclaration(node) && node.name.getText(source) === 'connectionUpdate'),
+      (ts.isPropertyDeclaration(node) && isLiteral(node.initializer)) || names.includes(node.name?.getText(source)),
   );
   const js = ts.transpileModule(
-    `class BaileysStartupService { ${members.map((node) => node.getText(source)).join('\n')} }
-     module.exports = BaileysStartupService;`,
+    `class ${className} { ${members.map((node) => node.getText(source)).join('\n')} }
+     module.exports = ${className};`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
   ).outputText;
+  const sandbox = { ...globals, module: { exports: {} } };
+  vm.runInNewContext(js, sandbox, { timeout: 5000 });
+  return sandbox.module.exports;
+}
+
+const silent = new quietLogger();
+const configService = {
+  get: () => ({ ENABLED: false, REDIS: { ENABLED: false }, SAVE_DATA: { INSTANCE: true } }),
+};
+
+// Run the real connection code of the service, the real session store, the real logout and
+// delete of the API and the real monitor listeners. Only the WhatsApp socket, the clock and
+// the database are stubbed. `effects` is what the outside sees; `timers` are the pending retries.
+function connection({ creds, wuid, qrCount = 0 }) {
   const effects = [];
   const timers = [];
-  const sandbox = {
-    module: { exports: {} },
-    DisconnectReason,
-    Events: { STATUS_INSTANCE: 'status.instance', CONNECTION_UPDATE: 'connection.update' },
-    setTimeout: (run, ms) => timers.push({ run, ms }),
+  const sockets = [];
+  const database = { up: true, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
+  const query = (run) => async (args) => {
+    if (!database.up) throw new Error('database unreachable');
+    return run(args);
   };
-  vm.runInNewContext(js, sandbox, { timeout: 5000 });
-  const instance = new sandbox.module.exports();
+  const prismaRepository = {
+    session: {
+      findUnique: query(() => database.session),
+      findFirst: query(() => database.session),
+      create: query(({ data }) => (database.session = { creds: data.creds })),
+      update: query(({ data }) => (database.session = { creds: data.creds })),
+      delete: query(() => (database.session = null)),
+      deleteMany: query(() => (database.session = null)),
+    },
+    instance: { findFirst: query(() => ({ id: 'id' })), update: query(() => ({ id: 'id' })) },
+  };
+  const { default: useMultiFileAuthStatePrisma } = loadTs('src/utils/use-multi-file-auth-state-prisma.ts', {
+    '@api/server.module': { prismaRepository },
+    '@api/services/cache.service': {},
+    '@config/env.config': { configService },
+    '@config/logger.config': { Logger: quietLogger },
+    '@config/path.config': { INSTANCE_DIR: 'instances' },
+    'fs/promises': { default: { mkdir: async () => {} } },
+    path: { default: { join: () => 'unused' } },
+    baileys: { BufferJSON, initAuthCreds: () => ({}), WAProto: proto },
+  });
+  const number = { effects, timers, sockets, database, whileLoading: async () => {} };
+
+  const makeSocket = () => {
+    const socket = {
+      user: { id: '1:1@s.whatsapp.net' },
+      ended: false,
+      ws: { on: () => {}, close: () => {} },
+      ev: { process: (listener) => (socket.receive = listener) },
+      logout: async () => {},
+      end: () => (socket.ended = true),
+    };
+    sockets.push(socket);
+    return socket;
+  };
+  const Service = loadMembers(
+    'src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts',
+    'BaileysStartupService',
+    [
+      'connectionStatus',
+      'connectionUpdate',
+      'connectToWhatsapp',
+      'createClient',
+      'defineAuthState',
+      'eventHandler',
+      'logoutClosedInstance',
+      'logoutInstance',
+      'scheduleReconnect',
+      'stopReconnecting',
+    ],
+    {
+      DisconnectReason,
+      Events: { STATUS_INSTANCE: 'status.instance', CONNECTION_UPDATE: 'connection.update' },
+      InternalServerErrorException: Error,
+      P: () => silent,
+      makeCacheableSignalKeyStore: (keys) => keys,
+      useMultiFileAuthStatePrisma,
+      fetchLatestWaWebVersion: async () => {
+        await number.whileLoading();
+        return { version: [2, 3000, 1] };
+      },
+      makeWASocket: () => {
+        effects.push('connect');
+        return makeSocket();
+      },
+      setTimeout: (run, ms) => {
+        const timer = { run, ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeout: (timer) => {
+        if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1);
+      },
+    },
+  );
+  const eventEmitter = new EventEmitter2();
+  eventEmitter.onAny((event) => effects.push(event));
+  const instance = new Service();
   Object.assign(instance, {
-    logger: new quietLogger(),
-    instanceId: 'isolated-connection-test',
-    instance: { name: 'numero_a', wuid, qrcode: { count: qrCount }, authState: { state: { creds } } },
-    configService: { get: () => ({ ENABLED: false }) },
+    logger: silent,
+    instanceId: 'id',
+    instance: { id: 'id', name: 'numero_a', wuid, qrcode: { count: qrCount }, authState: { state: { creds } } },
+    stateConnection: { state: 'open' },
+    eventProcessingQueue: Promise.resolve(),
+    configService,
+    eventEmitter,
+    prismaRepository,
+    localSettings: {},
+    messageProcessor: { mount: () => {}, onDestroy: () => {} },
+    messageHandle: { 'messages.upsert': () => {} },
+    client: makeSocket(),
+    loadChatwoot: () => {},
+    loadSettings: () => {},
+    loadWebhook: () => {},
+    loadProxy: () => {},
+    findSettings: query(() => null),
     sendDataWebhook: () => {},
     profilePicture: async () => ({ profilePictureUrl: null }),
     getProfileName: async () => 'Numero A',
-    prismaRepository: { instance: { update: async () => {} } },
-    eventEmitter: { emit: (event) => effects.push(event) },
-    client: { user: { id: '1:1@s.whatsapp.net' }, ws: { close: () => {} }, end: () => {} },
-    connectToWhatsapp: async () => effects.push('connect'),
   });
-  return {
+
+  const waInstances = { numero_a: instance };
+  const Monitor = loadMembers(
+    'src/api/services/monitor.service.ts',
+    'WAMonitoringService',
+    ['removeInstance', 'cleaningUp'],
+    { Events: {}, INSTANCE_DIR: 'instances', join: () => 'unused', rmSync: () => {} },
+  );
+  const monitor = Object.assign(new Monitor(), {
+    logger: silent,
+    configService,
+    eventEmitter,
+    prismaRepository,
+    waInstances,
+    db: configService.get(),
+    redis: configService.get(),
+    clearDelInstanceTime: () => {},
+    cleaningStoreData: async () => {},
+  });
+  monitor.removeInstance();
+
+  const Controller = loadMembers(
+    'src/api/controllers/instance.controller.ts',
+    'InstanceController',
+    ['connectionState', 'logout', 'deleteInstance'],
+    { Events: {}, BadRequestException: Error, InternalServerErrorException: Error },
+  );
+  number.api = Object.assign(new Controller(), {
+    logger: silent,
+    configService,
+    eventEmitter,
+    waMonitor: { waInstances },
+  });
+
+  return Object.assign(number, {
     instance,
-    effects,
-    timers,
     update: (connection) => instance.connectionUpdate({ connection }),
     close: (statusCode) =>
       instance.connectionUpdate({
@@ -268,7 +396,12 @@ function connection({ creds, wuid, qrCount = 0 }) {
         lastDisconnect: { error: { output: { statusCode } }, date: new Date() },
       }),
     retry: () => timers.shift().run(),
-  };
+    // Let every pending retry fire, if any is left
+    elapse: async () => {
+      for (const { run } of timers.splice(0)) await run();
+    },
+    isOnline: () => sockets.slice(1).some((socket) => !socket.ended),
+  });
 }
 
 test('S3: a paired number that closes with 408 reconnects and is not logged out', async () => {
@@ -328,19 +461,136 @@ test('S3: retries back off up to 60 s during an outage and start over after an o
   assert.equal(number.timers[0].ms, 3000);
 });
 
-test('S3: a pending retry gives way to a manual connect or logout', async () => {
-  const connected = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
-  await connected.close(408);
-  await connected.update('connecting');
-  await connected.update('open');
-  await connected.retry();
-  assert.deepEqual(connected.effects, [], 'no second socket');
+test('S3: a pending retry gives way to a manual connect', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.close(408);
+  await number.update('connecting');
+  await number.update('open');
+  await number.retry();
+  assert.deepEqual(number.effects, [], 'no second socket');
+});
 
-  const loggedOut = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
-  await loggedOut.close(408);
-  loggedOut.instance.endSession = true; // set by logoutInstance()
-  await loggedOut.retry();
-  assert.deepEqual(loggedOut.effects, [], 'no connection after a logout');
+test('S3: a retry that throws schedules the next one with the same back-off', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  number.whileLoading = async () => {
+    throw new Error('version lookup failed');
+  };
+  await number.close(408);
+  const delays = [];
+  for (let n = 0; n < 6; n++) {
+    delays.push(number.timers[0].ms);
+    await number.retry();
+    assert.equal(number.timers.length, 1, 'one retry pending');
+  }
+  assert.deepEqual(delays, [3000, 6000, 12000, 24000, 48000, 60000]);
+  number.whileLoading = async () => {};
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect'], 'it connects once the failure is over');
+});
+
+test('S3: a close that arrives while the database is down still schedules a retry', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.instance.connectToWhatsapp();
+  number.database.up = false;
+  await number.sockets.at(-1).receive({
+    'connection.update': { connection: 'close', lastDisconnect: { error: { output: { statusCode: 408 } } } },
+  });
+  await number.instance.eventProcessingQueue;
+  assert.equal(number.timers.length, 1);
+});
+
+test('S3: a retry that could not read the session does not turn the next 408 into a logout', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const saved = number.database.session;
+  await number.close(408);
+  number.database.up = false;
+  await number.retry();
+  number.database.up = true;
+  assert.equal(number.instance.instance.authState.state.creds.account, undefined, 'blank credentials in memory');
+  await number.close(408);
+  await tick();
+  assert.equal(number.database.session, saved, 'the saved session is kept');
+  await number.retry();
+  assert.deepEqual(number.effects, ['connect', 'connect']);
+  assert.ok(number.instance.instance.authState.state.creds.account, 'and used again');
+});
+
+test('S3: after a real logout the number counts as never paired', async () => {
+  for (const logout of [(number) => number.close(401), (number) => number.api.logout({ instanceName: 'numero_a' })]) {
+    const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    await number.update('open');
+    await logout(number);
+    await tick();
+    await number.instance.connectToWhatsapp();
+    await number.close(408); // the QR codes ran out
+    assert.equal(number.timers.length, 0, 'no new QR cycle');
+  }
+});
+
+test('S3: a number logged out through the API during a retry wait stays out', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.close(408);
+  const { status } = await number.api.logout({ instanceName: 'numero_a' });
+  await number.elapse();
+  await tick();
+  assert.equal(status, 'SUCCESS');
+  assert.ok(!number.isOnline(), 'no connection after the logout');
+  assert.equal(number.database.session, null, 'no session left for the next restart');
+  assert.deepEqual(number.effects, ['logout.instance']);
+});
+
+test('S3: a number deleted through the API during a retry wait stays out', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.close(408);
+  await number.api.deleteInstance({ instanceName: 'numero_a' });
+  await number.elapse();
+  assert.deepEqual(number.effects, ['remove.instance'], 'no socket for a deleted instance');
+});
+
+test('S3: a logout or delete while a retry is already loading also wins', async () => {
+  for (const action of ['logout', 'deleteInstance']) {
+    const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    await number.close(408);
+    number.whileLoading = () => number.api[action]({ instanceName: 'numero_a' });
+    await number.elapse();
+    assert.ok(!number.isOnline(), `${action}: the new socket is dropped`);
+    assert.equal(number.timers.length, 0);
+
+    const failing = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    await failing.close(408);
+    failing.whileLoading = async () => {
+      await failing.api[action]({ instanceName: 'numero_a' });
+      throw new Error('version lookup failed');
+    };
+    await failing.elapse();
+    assert.equal(failing.timers.length, 0, `${action}: a failed attempt is not repeated`);
+  }
+});
+
+test('S3: a number logged out and paired again in the same process still reconnects', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.update('open');
+  await number.api.logout({ instanceName: 'numero_a' });
+  await number.instance.connectToWhatsapp();
+  Object.assign(number.instance.instance.authState.state.creds, PAIRED); // Baileys pairs in place
+  await number.update('open');
+  await number.close(408);
+  assert.equal(number.timers.length, 1);
+});
+
+test('S3: a new pairing after an outage and a logout waits 3 s for its 515 restart', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net', qrCount: 1 });
+  for (let n = 0; n < 6; n++) {
+    await number.close(408);
+    await number.retry();
+  }
+  await number.close(401);
+  await number.instance.connectToWhatsapp();
+  await number.close(515);
+  assert.deepEqual(
+    number.timers.map(({ ms }) => ms),
+    [3000],
+  );
 });
 
 // ---------------------------------------------------------------- S1

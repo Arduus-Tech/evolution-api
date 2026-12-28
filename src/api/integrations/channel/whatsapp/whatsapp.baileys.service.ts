@@ -266,6 +266,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private eventProcessingQueue: Promise<void> = Promise.resolve();
   private _lastStream515At = 0;
   private reconnectAttempts = 0; // Reconnections scheduled since the connection last opened
+  private reconnectTimer?: NodeJS.Timeout; // Kept while its attempt runs; unset once cancelled
+  // Outlives `authState`, which a retry replaces with blank credentials when the read fails
+  private isPaired = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -296,6 +299,7 @@ export class BaileysStartupService extends ChannelStartupService {
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
+    this.stopReconnecting();
 
     this.messageProcessor.onDestroy();
 
@@ -357,6 +361,47 @@ export class BaileysStartupService extends ChannelStartupService {
     });
   }
 
+  // Logout of a number that is already closed: there is no socket to log out, but a retry may
+  // be waiting and the saved session would bring the number back on the next restart.
+  public logoutClosedInstance() {
+    const hadSession = this.isPaired;
+    this.stopReconnecting();
+    if (hadSession) this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
+  }
+
+  // The number was logged out or deleted: no retry may bring it back.
+  public stopReconnecting() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.reconnectAttempts = 0;
+    this.isPaired = false;
+  }
+
+  private scheduleReconnect() {
+    // Wait 3 seconds, doubling up to 60 while the connection does not open, so that a
+    // long network outage does not become a rapid reconnection loop
+    const delayMs = Math.min(3000 * 2 ** this.reconnectAttempts, 60_000);
+    this.reconnectAttempts++;
+    this.logger.info(`Reconnecting in ${delayMs / 1000} seconds...`);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(async () => {
+      // Someone may have connected or logged out by hand during the wait
+      if (this.stateConnection.state !== 'close' || this.endSession) return;
+      try {
+        const client = await this.connectToWhatsapp(this.phoneNumber);
+        if (!this.reconnectTimer) {
+          // Logged out or deleted while this attempt was loading: drop the new socket
+          this.endSession = true;
+          client.end(new Error('Instance logout'));
+        }
+      } catch (error) {
+        // No socket was created, so no close event will come to schedule the next attempt
+        this.logger.error(error);
+        if (this.reconnectTimer) this.scheduleReconnect();
+      }
+    }, delayMs);
+  }
+
   public async getProfileName() {
     let profileName = this.client.user?.name ?? this.client.user?.verifiedName;
     if (!profileName) {
@@ -402,6 +447,10 @@ export class BaileysStartupService extends ChannelStartupService {
       isDeleting: this.isDeleting,
       endSession: this.endSession,
     });
+
+    // `account` is written only when a pairing completes, by QR or by code. `me` is also
+    // set by a pairing code nobody accepted, and `wuid` is empty until the first open.
+    if (!this.endSession && this.instance.authState?.state?.creds?.account) this.isPaired = true;
 
     if (qr) {
       if (this.instance.qrcode.count === this.configService.get<QrCode>('QRCODE').LIMIT) {
@@ -502,14 +551,11 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      // `account` is written only when a pairing completes, by QR or by code. `me` is also
-      // set by a pairing code nobody accepted, and `wuid` is empty until the first open.
-      const isPaired = !!this.instance.authState?.state?.creds?.account;
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
       // Baileys closes with 408 when the QR codes run out, where reconnecting would only
       // start a new QR cycle (#2501), and also when the network drops. On a paired number
       // it can only be the network: the session is still valid and must not be erased.
-      if (!isPaired) codesToNotReconnect.push(DisconnectReason.timedOut);
+      if (!this.isPaired) codesToNotReconnect.push(DisconnectReason.timedOut);
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
       // This prevents infinite loop that blocks QR code generation
@@ -523,7 +569,7 @@ export class BaileysStartupService extends ChannelStartupService {
         !codesToNotReconnect.includes(statusCode) || (statusCode === DisconnectReason.loggedOut && recentStream515);
 
       // A paired number loaded after a restart also looks initial, but it has no QR to wait for.
-      if (isInitialConnection && !(isPaired && shouldReconnect)) {
+      if (isInitialConnection && !(this.isPaired && shouldReconnect)) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
         return;
       }
@@ -536,16 +582,7 @@ export class BaileysStartupService extends ChannelStartupService {
       });
 
       if (shouldReconnect) {
-        // Wait 3 seconds, doubling up to 60 while the connection does not open, so that a
-        // long network outage does not become a rapid reconnection loop
-        const delayMs = Math.min(3000 * 2 ** this.reconnectAttempts, 60_000);
-        this.reconnectAttempts++;
-        this.logger.info(`Reconnecting in ${delayMs / 1000} seconds...`);
-        setTimeout(async () => {
-          // Someone may have connected or logged out by hand during the wait
-          if (this.stateConnection.state !== 'close' || this.endSession) return;
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, delayMs);
+        this.scheduleReconnect();
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -574,6 +611,7 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
+        this.stopReconnecting();
         this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
         this.client?.ws?.close();
         this.client.end(new Error('Close connection'));
@@ -818,6 +856,7 @@ export class BaileysStartupService extends ChannelStartupService {
     };
 
     this.endSession = false;
+    this.isDeleting = false;
 
     this.client = makeWASocket(socketConfig);
 
@@ -2123,6 +2162,11 @@ export class BaileysStartupService extends ChannelStartupService {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
+            // Before the settings read: if the database is down, a close must still schedule a retry
+            if (events['connection.update']) {
+              this.connectionUpdate(events['connection.update']);
+            }
+
             const database = this.configService.get<Database>('DATABASE');
             const settings = await this.findSettings();
 
@@ -2143,10 +2187,6 @@ export class BaileysStartupService extends ChannelStartupService {
               }
 
               this.sendDataWebhook(Events.CALL, call);
-            }
-
-            if (events['connection.update']) {
-              this.connectionUpdate(events['connection.update']);
             }
 
             if (events['creds.update']) {
