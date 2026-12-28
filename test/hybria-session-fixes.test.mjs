@@ -249,8 +249,14 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const timers = [];
   const sockets = [];
   // `failingReads` is how many of the next reads of the session fail while the rest works, and
-  // `readOnly` refuses every write of it
-  const database = { up: true, readOnly: false, failingReads: 0, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
+  // `readOnly` refuses every write of it. `failingListings` is the same for the list of instances.
+  const database = {
+    up: true,
+    readOnly: false,
+    failingReads: 0,
+    failingListings: 0,
+    session: { creds: JSON.stringify(JSON.stringify(creds)) },
+  };
   const query = (run) => async (args) => {
     if (!database.up) throw new Error('database unreachable');
     return run(args);
@@ -273,7 +279,10 @@ function connection({ creds, wuid, qrCount = 0 }) {
     },
     instance: {
       findFirst: query(() => ({ id: 'id' })),
-      findMany: query(() => [{ id: 'id', name: 'numero_a', connectionStatus: 'open' }]),
+      findMany: query(() => {
+        if (database.failingListings > 0 && database.failingListings--) throw new Error('connection reset');
+        return [{ id: 'id', name: 'numero_a', connectionStatus: 'open' }];
+      }),
       update: query(() => ({ id: 'id' })),
     },
   };
@@ -287,7 +296,9 @@ function connection({ creds, wuid, qrCount = 0 }) {
     path: { default: { join: () => 'unused' } },
     baileys: { BufferJSON, initAuthCreds: () => ({}), WAProto: proto },
   });
-  const number = { effects, timers, sockets, database, whileLoading: async () => {} };
+  // `waits` are the pauses the server made while starting
+  const waits = [];
+  const number = { effects, timers, waits, sockets, database, whileLoading: async () => {} };
 
   const makeSocket = () => {
     const socket = {
@@ -373,14 +384,31 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const Monitor = loadMembers(
     'src/api/services/monitor.service.ts',
     'WAMonitoringService',
-    ['removeInstance', 'cleaningUp', 'loadInstance', 'loadInstancesFromDatabasePostgres', 'setInstance'],
+    [
+      'removeInstance',
+      'cleaningUp',
+      'loadInstance',
+      'loadInstancesFromDatabasePostgres',
+      'readAtStartup',
+      'setInstance',
+    ],
     {
       Events: {},
       INSTANCE_DIR: 'instances',
       Integration: {},
       channelController: { init: () => instance },
       join: () => 'unused',
+      process: {
+        exit: (code) => {
+          effects.push(`exit ${code}`);
+          throw new Error('the process ended'); // The real one does not return either
+        },
+      },
       rmSync: () => {},
+      setTimeout: (run, ms) => {
+        waits.push(ms);
+        setImmediate(run);
+      },
     },
   );
   const monitor = Object.assign(new Monitor(), {
@@ -1164,8 +1192,7 @@ test('T1: an old save that ends late does not hide that the newest one failed', 
   await number.instance.connectToWhatsapp();
   await number.update('open');
   const ends = [];
-  number.instance.instance.authState.saveCreds = () =>
-    new Promise((resolve, reject) => ends.push({ resolve, reject }));
+  number.instance.instance.authState.saveCreds = () => new Promise((resolve, reject) => ends.push({ resolve, reject }));
   await number.changeCreds({ nextPreKeyId: 31 });
   await number.changeCreds({ nextPreKeyId: 61 });
   assert.equal(ends.length, 2);
@@ -1193,6 +1220,30 @@ test('T1: a number logged out or deleted while its save is being repeated leaves
     await tick();
     assert.equal(number.database.session, null, action);
   }
+});
+
+test('T2: a server that cannot list the instances at first loads them when the database answers', async () => {
+  const number = connection({ creds: PAIRED });
+  number.database.failingListings = 4;
+  await number.restart();
+  assert.deepEqual(number.effects, ['connect'], 'one connection, no exit');
+  assert.deepEqual(number.waits, [2000, 4000, 8000, 16000]);
+  const { instance } = await number.api.connectionState({ instanceName: 'numero_a' });
+  assert.ok(instance.state, 'the API knows the instance');
+});
+
+test('T2: a server that never lists the instances ends with an error code', async () => {
+  const number = connection({ creds: PAIRED });
+  number.database.up = false;
+  await number.restart();
+  assert.deepEqual(number.effects, ['exit 1']);
+});
+
+test('T2: a server that lists the instances at once does not wait', async () => {
+  const number = connection({ creds: PAIRED });
+  await number.restart();
+  assert.deepEqual(number.effects, ['connect']);
+  assert.deepEqual(number.waits, []);
 });
 
 // The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with
