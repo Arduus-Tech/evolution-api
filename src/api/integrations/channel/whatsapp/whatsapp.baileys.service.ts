@@ -372,7 +372,9 @@ export class BaileysStartupService extends ChannelStartupService {
   // Logout of a number that is already closed: there is no socket to log out, but a retry may
   // be waiting and the saved session would bring the number back on the next restart.
   public logoutClosedInstance() {
-    const hadSession = this.isPaired;
+    // While the first load after a restart keeps failing, only the pending retry tells that there
+    // is a session: isPaired is set from credentials that were never read.
+    const hadSession = this.isPaired || !!this.reconnectTimer;
     this.stopReconnecting();
     if (hadSession) this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
   }

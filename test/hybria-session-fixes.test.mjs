@@ -1010,6 +1010,19 @@ test('R4: an API logout whose read of the session fails still drops the signal k
   assert.equal(number.database.session, null);
 });
 
+test('R4: a number logged out while its first load is being retried does not come back', async () => {
+  const number = connection({ creds: PAIRED });
+  number.database.failingReads = 1;
+  await number.restart();
+  assert.equal(number.timers.length, 1, 'a retry is pending');
+  const { status } = await number.api.logout({ instanceName: 'numero_a' });
+  await tick();
+  assert.equal(status, 'SUCCESS');
+  assert.equal(number.timers.length, 0);
+  assert.equal(number.database.session, null, 'no session left for the next restart');
+  assert.deepEqual(number.effects, ['logout.instance'], 'and no connection');
+});
+
 // The real version lookup. `cache` is what Redis does and `online` whether the internet answers.
 // Limits run out at once; `waited` adds them up, so it is how long a stuck lookup would take.
 function versionLookup({ cache, online }) {
