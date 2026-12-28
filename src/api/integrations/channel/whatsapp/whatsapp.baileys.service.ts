@@ -1869,9 +1869,10 @@ export class BaileysStartupService extends ChannelStartupService {
 
       for await (const { key, update } of args) {
         const keyAny = key as any;
-        // The webhook carries the addresses as Baileys gave them: the device suffix is what tells
-        // an error on one linked device from an error of the contact. Only the lookups use the cut one.
-        const { remoteJid: receivedRemoteJid, participant: receivedParticipant } = keyAny;
+        // The webhooks carry the addresses as Baileys gave them: the device suffix is what tells an
+        // error on one linked device from an error of the contact. Only the lookups use `key`, which
+        // is cut here and later takes the address of the stored message.
+        const receivedKey = { ...key };
         if (keyAny.remoteJid) {
           keyAny.remoteJid = keyAny.remoteJid.replace(/:.*$/, '');
         }
@@ -1932,9 +1933,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
           const message: any = {
             keyId: key.id,
-            remoteJid: receivedRemoteJid,
+            remoteJid: receivedKey.remoteJid,
             fromMe: key.fromMe,
-            participant: receivedParticipant,
+            participant: receivedKey.participant,
             status: status[update.status] ?? 'SERVER_ACK',
             pollUpdates,
             instanceId: this.instanceId,
@@ -1999,7 +2000,7 @@ export class BaileysStartupService extends ChannelStartupService {
           }
 
           if (update.message === null && update.status === undefined) {
-            this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
+            this.sendDataWebhook(Events.MESSAGES_DELETE, { ...receivedKey, status: 'DELETED' });
 
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
               await this.prismaRepository.messageUpdate.create({ data: message });

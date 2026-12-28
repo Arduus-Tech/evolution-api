@@ -823,6 +823,7 @@ function messaging({ stored = null, chats = [], refuse = () => false, s3 } = {})
       Buffer,
       Events: {
         CHATS_UPSERT: 'chats.upsert',
+        MESSAGES_DELETE: 'messages.delete',
         MESSAGES_SET: 'messages.set',
         MESSAGES_UPDATE: 'messages.update',
         MESSAGES_UPSERT: 'messages.upsert',
@@ -1244,6 +1245,19 @@ test('T2: a server that lists the instances at once does not wait', async () => 
   await number.restart();
   assert.deepEqual(number.effects, ['connect']);
   assert.deepEqual(number.waits, []);
+});
+
+test('T4: a deleted message reaches the webhook with its key as Baileys gave it', async () => {
+  const stored = { id: 'row', key: { id: 'sent', remoteJid: '5@s.whatsapp.net', fromMe: false }, status: 'READ' };
+  for (const key of [
+    { id: 'sent', remoteJid: '1:7@lid', fromMe: false, participant: '2:3@lid' },
+    { id: 'sent', remoteJid: '1@lid', fromMe: false },
+  ]) {
+    const number = messaging({ stored });
+    await number.receive('messages.update', [{ key: { ...key }, update: { message: null } }]);
+    assert.deepEqual(number.sent('messages.delete'), [{ ...key, status: 'DELETED' }]);
+    assert.equal(number.updates[0].messageId, 'row', 'the stored message is still found');
+  }
 });
 
 // The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with
