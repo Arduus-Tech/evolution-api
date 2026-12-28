@@ -269,6 +269,12 @@ export class BaileysStartupService extends ChannelStartupService {
   private reconnectTimer?: NodeJS.Timeout; // Kept while its attempt runs; unset once cancelled
   // Outlives `authState`: a retry that loads blank credentials for a paired number is refused
   private isPaired = false;
+  private hasUnsavedCreds = false; // The credentials in memory are newer than the saved ones
+  private lastCredsSave = 0; // Number of the latest save, so that an older one cannot answer for it
+  private landedCredsSave = 0; // Number of the newest save of this session that reached the database
+  private erasedCredsSave = 0; // Saves up to this number belong to a session that was logged out
+  private credsTimer?: NodeJS.Timeout;
+  private openTimer?: NodeJS.Timeout; // Runs until the WebSocket of the current attempt opens
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -379,8 +385,76 @@ export class BaileysStartupService extends ChannelStartupService {
     if (hadSession) this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
   }
 
+  // Save the credentials, trying again when the database refuses: after 3 seconds, doubling up to
+  // 60, 10 times in about 6 minutes. If all fail they stay marked as unsaved, and the next
+  // creds.update or the next connection starts over. A connection that went silent refuses nothing
+  // and may never answer, so 30 seconds without an answer count as a refusal too: Prisma itself
+  // gives up waiting for a free connection after 10, and a save makes two queries.
+  private async saveCreds(attempt = 1) {
+    clearTimeout(this.credsTimer);
+    const save = ++this.lastCredsSave;
+    this.hasUnsavedCreds = true;
+    let limit: NodeJS.Timeout;
+    try {
+      const write = this.instance.authState.saveCreds().then(() => this.credsLanded(save));
+      const silence = new Promise<never>((_, reject) => {
+        limit = setTimeout(() => reject(new Error('no answer in 30 seconds')), 30_000);
+      });
+      await Promise.race([write, silence]);
+    } catch (error) {
+      // A later save writes all that this one had, and after a logout there is nothing to save
+      if (save !== this.lastCredsSave) return;
+      const reason = (error as Error)?.message;
+      if (attempt > 10) {
+        this.logger.error(`The session is NOT saved, a restart now would lose it (${reason})`);
+        return;
+      }
+      const delayMs = Math.min(3000 * 2 ** (attempt - 1), 60_000);
+      this.logger.warn(`Session not saved (${reason}), trying again in ${delayMs / 1000} seconds...`);
+      this.credsTimer = setTimeout(() => this.saveCreds(attempt + 1), delayMs);
+    } finally {
+      clearTimeout(limit);
+    }
+  }
+
+  // Saves may land out of order, and one given up as silent may still land. One that lands after a
+  // newer one may have put older credentials in the row, so they are saved again. The saves do not
+  // wait for each other: one that never answers would hold all the later ones.
+  private credsLanded(save: number) {
+    if (save < this.landedCredsSave) {
+      this.saveCreds();
+      return;
+    }
+    if (save <= this.erasedCredsSave) return;
+    this.landedCredsSave = save;
+    if (save === this.lastCredsSave) this.hasUnsavedCreds = false;
+  }
+
+  // When the upgrade to WebSocket is answered with an HTTP error and the server hangs up, Baileys
+  // never says that the connection closed, and only a close schedules a retry. Its own limit is 30
+  // seconds (connectTimeoutMs): twice that without an open or a close means that none will come.
+  // Once the WebSocket opens, Baileys ends by itself a login that stalls. A QR code comes after
+  // that, so this never cuts short someone who is pairing.
+  private limitOpening(client: WASocket) {
+    clearTimeout(this.openTimer);
+    const openTimer = setTimeout(() => {
+      client.end(new Boom('The WebSocket neither opened nor closed', { statusCode: DisconnectReason.timedOut }));
+    }, 60_000);
+    this.openTimer = openTimer;
+    client.ws.on('open', () => clearTimeout(openTimer));
+    client.ev.on('connection.update', ({ connection }) => {
+      if (connection === 'close') clearTimeout(openTimer);
+    });
+  }
+
   // The number was logged out or deleted: no retry may bring it back.
   public stopReconnecting() {
+    clearTimeout(this.openTimer);
+    // A save repeated after the logout would write the erased session again
+    clearTimeout(this.credsTimer);
+    this.erasedCredsSave = this.lastCredsSave++;
+    this.landedCredsSave = 0;
+    this.hasUnsavedCreds = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.reconnectAttempts = 0;
@@ -761,6 +835,14 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
+    // What is loaded below replaces the credentials in memory. While those are newer than the saved
+    // ones, a pairing included, they are saved first. If that fails there is no socket: the next
+    // retry tries again, and meanwhile WhatsApp keeps the messages that could not be stored here.
+    if (this.hasUnsavedCreds) {
+      await this.saveCreds();
+      if (this.hasUnsavedCreds) throw new Error('The session in memory could not be saved yet');
+    }
+
     const authState = await this.defineAuthState();
     // A socket with blank credentials would log a paired number in as a new device, ask for QR
     // codes nobody scans and stop reconnecting. Throwing leaves it to the next retry.
@@ -882,6 +964,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     this.eventHandler();
+    this.limitOpening(this.client);
 
     this.client.ws.on('CB:call', (packet) => {
       console.log('CB:call', packet);
@@ -1830,9 +1913,10 @@ export class BaileysStartupService extends ChannelStartupService {
 
       for await (const { key, update } of args) {
         const keyAny = key as any;
-        // The webhook carries the addresses as Baileys gave them: the device suffix is what tells
-        // an error on one linked device from an error of the contact. Only the lookups use the cut one.
-        const { remoteJid: receivedRemoteJid, participant: receivedParticipant } = keyAny;
+        // The webhooks carry the addresses as Baileys gave them: the device suffix is what tells an
+        // error on one linked device from an error of the contact. Only the lookups use `key`, which
+        // is cut here and later takes the address of the stored message.
+        const receivedKey = { ...key };
         if (keyAny.remoteJid) {
           keyAny.remoteJid = keyAny.remoteJid.replace(/:.*$/, '');
         }
@@ -1893,9 +1977,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
           const message: any = {
             keyId: key.id,
-            remoteJid: receivedRemoteJid,
+            remoteJid: receivedKey.remoteJid,
             fromMe: key.fromMe,
-            participant: receivedParticipant,
+            participant: receivedKey.participant,
             status: status[update.status] ?? 'SERVER_ACK',
             pollUpdates,
             instanceId: this.instanceId,
@@ -1960,7 +2044,7 @@ export class BaileysStartupService extends ChannelStartupService {
           }
 
           if (update.message === null && update.status === undefined) {
-            this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
+            this.sendDataWebhook(Events.MESSAGES_DELETE, { ...receivedKey, status: 'DELETED' });
 
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
               await this.prismaRepository.messageUpdate.create({ data: message });
@@ -2184,7 +2268,12 @@ export class BaileysStartupService extends ChannelStartupService {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
-            // Before the settings read: if the database is down, a close must still schedule a retry
+            // Both before the settings read: if the database is down, the credentials must still be
+            // saved later, and a close must still schedule a retry
+            if (events['creds.update']) {
+              this.saveCreds();
+            }
+
             if (events['connection.update']) {
               this.connectionUpdate(events['connection.update']);
             }
@@ -2209,10 +2298,6 @@ export class BaileysStartupService extends ChannelStartupService {
               }
 
               this.sendDataWebhook(Events.CALL, call);
-            }
-
-            if (events['creds.update']) {
-              this.instance.authState.saveCreds();
             }
 
             if (events['messaging-history.set']) {

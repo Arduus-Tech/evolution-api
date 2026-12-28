@@ -318,15 +318,30 @@ export class WAMonitoringService {
     this.waInstances[instanceData.instanceName] = instance;
   }
 
+  // Reads of the list of instances at startup. A server that could not read it has no number, and
+  // GET / answers all the same: after 5 failures in about 30 seconds the process ends, so that the
+  // orchestrator starts it again.
+  private async readAtStartup<T>(read: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await read();
+      } catch (error) {
+        this.logger.error(`Could not read the instances to load, attempt ${attempt} of 5: ${error?.message}`);
+        if (attempt === 5) process.exit(1);
+        await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+      }
+    }
+  }
+
   private async loadInstancesFromRedis() {
     const keys = await this.cache.keys();
 
     if (keys?.length > 0) {
       await Promise.all(
         keys.map(async (k) => {
-          const instanceData = await this.prismaRepository.instance.findUnique({
-            where: { id: k.split(':')[1] },
-          });
+          const instanceData = await this.readAtStartup(() =>
+            this.prismaRepository.instance.findUnique({ where: { id: k.split(':')[1] } }),
+          );
 
           if (!instanceData) {
             return;
@@ -351,9 +366,9 @@ export class WAMonitoringService {
   private async loadInstancesFromDatabasePostgres() {
     const clientName = await this.configService.get<Database>('DATABASE').CONNECTION.CLIENT_NAME;
 
-    const instances = await this.prismaRepository.instance.findMany({
-      where: { clientName: clientName },
-    });
+    const instances = await this.readAtStartup(() =>
+      this.prismaRepository.instance.findMany({ where: { clientName: clientName } }),
+    );
 
     if (instances.length === 0) {
       return;
@@ -384,9 +399,9 @@ export class WAMonitoringService {
 
     await Promise.all(
       instances?.data?.map(async (instanceId: string) => {
-        const instance = await this.prismaRepository.instance.findUnique({
-          where: { id: instanceId },
-        });
+        const instance = await this.readAtStartup(() =>
+          this.prismaRepository.instance.findUnique({ where: { id: instanceId } }),
+        );
 
         this.setInstance({
           instanceId: instance.id,
