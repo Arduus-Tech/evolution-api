@@ -22,8 +22,13 @@ const FETCH_LIMIT_MS = 2500;
 const withLimit = <T>(work: Promise<T>, ms: number): Promise<T | undefined> =>
   Promise.race([work, new Promise<undefined>((resolve) => setTimeout(resolve, ms))]);
 
+// `isLatest` is false when the site did not answer and the version is the one bundled with Baileys.
+// That one is not cached: it would hide the site's answer for an hour after it is back.
 const fetchBaileysVersion = async () =>
-  (await withLimit(fetchLatestBaileysVersion(), FETCH_LIMIT_MS))?.version ?? DEFAULT_CONNECTION_CONFIG.version;
+  (await withLimit(fetchLatestBaileysVersion(), FETCH_LIMIT_MS)) ?? {
+    version: DEFAULT_CONNECTION_CONFIG.version,
+    isLatest: false,
+  };
 
 // Kept between calls: while Redis is down each new engine opens one more client that never closes
 let defaultVersionCache: CacheService;
@@ -78,15 +83,18 @@ export const fetchLatestWaWebVersion = async (options: AxiosRequestConfig<{}>, c
       }
 
       // Fetch and cache Baileys fallback version
+      const baileysVersion = await fetchBaileysVersion();
       const fallbackVersion = {
-        version: (await fetchBaileysVersion()) as WAVersion,
+        version: baileysVersion.version as WAVersion,
         isLatest: false,
         error: {
           message: 'Could not find client revision in the fetched content',
         },
       };
 
-      await versionCache.set(CACHE_KEY_BAILEYS_FALLBACK_VERSION, fallbackVersion, CACHE_TTL_SECONDS);
+      if (baileysVersion.isLatest) {
+        await versionCache.set(CACHE_KEY_BAILEYS_FALLBACK_VERSION, fallbackVersion, CACHE_TTL_SECONDS);
+      }
       return fallbackVersion;
     }
 
@@ -109,13 +117,16 @@ export const fetchLatestWaWebVersion = async (options: AxiosRequestConfig<{}>, c
     }
 
     // Fetch and cache Baileys fallback version
+    const baileysVersion = await fetchBaileysVersion();
     const fallbackVersion = {
-      version: (await fetchBaileysVersion()) as WAVersion,
+      version: baileysVersion.version as WAVersion,
       isLatest: false,
       error,
     };
 
-    await versionCache.set(CACHE_KEY_BAILEYS_FALLBACK_VERSION, fallbackVersion, CACHE_TTL_SECONDS);
+    if (baileysVersion.isLatest) {
+      await versionCache.set(CACHE_KEY_BAILEYS_FALLBACK_VERSION, fallbackVersion, CACHE_TTL_SECONDS);
+    }
     return fallbackVersion;
   }
 };

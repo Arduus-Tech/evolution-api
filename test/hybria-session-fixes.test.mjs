@@ -1023,9 +1023,10 @@ test('R4: a number logged out while its first load is being retried does not com
   assert.deepEqual(number.effects, ['logout.instance'], 'and no connection');
 });
 
-// The real version lookup. `cache` is what Redis does and `online` whether the internet answers.
+// The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with
+// `page`, and `secondSource` what Baileys' own lookup does.
 // Limits run out at once; `waited` adds them up, so it is how long a stuck lookup would take.
-function versionLookup({ cache, online }) {
+function versionLookup({ cache, online, page = '"client_revision":222', secondSource }) {
   const lookup = { waited: 0, engines: 0, fetches: 0 };
   const expire = (run, ms) => {
     lookup.waited += ms;
@@ -1040,14 +1041,14 @@ function versionLookup({ cache, online }) {
         default: {
           get: (_url, { signal }) => {
             lookup.fetches++;
-            if (online) return Promise.resolve({ data: '"client_revision":222' });
+            if (online) return Promise.resolve({ data: page });
             return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
           },
         },
       },
       baileys: {
         DEFAULT_CONNECTION_CONFIG: { version: [2, 3000, 111] },
-        fetchLatestBaileysVersion: never,
+        fetchLatestBaileysVersion: secondSource ?? never,
       },
       '../api/services/cache.service': loadTs('src/api/services/cache.service.ts', {
         '@config/logger.config': { Logger: quietLogger },
@@ -1100,4 +1101,24 @@ test('R5: a healthy cache still answers without a fetch', async () => {
   const lookup = versionLookup({ cache: { get: async () => cached }, online: true });
   assert.equal(await lookup.run(), '2.3000.333');
   assert.equal(lookup.fetches, 0);
+});
+
+test('R5: the bundled version is used only until the second source answers again', async () => {
+  const slow = () => new Promise(() => {});
+  // What Baileys returns when its own fetch fails
+  const failed = async () => ({ version: [2, 3000, 111], isLatest: false, error: new Error('refused') });
+  const answers = async () => ({ version: [2, 3000, 999], isLatest: true });
+  for (const whatsapp of [{ online: false }, { online: true, page: 'no revision here' }]) {
+    for (const down of [slow, failed]) {
+      const redis = new Map();
+      const cache = { get: async (key) => redis.get(key), set: async (key, value) => redis.set(key, value) };
+      let second = down;
+      const lookup = versionLookup({ ...whatsapp, cache, secondSource: () => second() });
+      assert.equal(await lookup.run(), '2.3000.111', 'the version Baileys ships');
+      second = answers;
+      assert.equal(await lookup.run(), '2.3000.999');
+      second = down;
+      assert.equal(await lookup.run(), '2.3000.999', 'a real answer is still cached');
+    }
+  }
 });
