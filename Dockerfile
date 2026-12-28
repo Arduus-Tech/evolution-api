@@ -31,7 +31,7 @@ COPY ./runWithProvider.js ./
 COPY ./test ./test
 # node --test treats each argument as a glob and silently skips one that matches no
 # file, so the files are checked first and the totals asserted after the run.
-RUN set -e;     for f in test/reply-context.test.mjs test/hybria-session-fixes.test.mjs; do test -f "$f" || { echo "missing $f"; exit 1; }; done;     node --test --test-reporter=tap test/reply-context.test.mjs test/hybria-session-fixes.test.mjs | tee /tmp/hybria-tests.tap;     grep -qx '# fail 0' /tmp/hybria-tests.tap;     grep -qx '# pass 73' /tmp/hybria-tests.tap || { echo "expected 73 passing tests"; exit 1; }
+RUN set -e;     for f in test/reply-context.test.mjs test/hybria-session-fixes.test.mjs; do test -f "$f" || { echo "missing $f"; exit 1; }; done;     node --test --test-reporter=tap test/reply-context.test.mjs test/hybria-session-fixes.test.mjs | tee /tmp/hybria-tests.tap;     grep -qx '# fail 0' /tmp/hybria-tests.tap;     grep -qx '# pass 77' /tmp/hybria-tests.tap || { echo "expected 77 passing tests"; exit 1; }
 
 COPY ./Docker ./Docker
 

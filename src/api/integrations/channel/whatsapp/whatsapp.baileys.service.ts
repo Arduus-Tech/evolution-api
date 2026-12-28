@@ -271,6 +271,8 @@ export class BaileysStartupService extends ChannelStartupService {
   private isPaired = false;
   private hasUnsavedCreds = false; // The credentials in memory are newer than the saved ones
   private lastCredsSave = 0; // Number of the latest save, so that an older one cannot answer for it
+  private landedCredsSave = 0; // Number of the newest save of this session that reached the database
+  private erasedCredsSave = 0; // Saves up to this number belong to a session that was logged out
   private credsTimer?: NodeJS.Timeout;
   private openTimer?: NodeJS.Timeout; // Runs until the WebSocket of the current attempt opens
 
@@ -385,14 +387,20 @@ export class BaileysStartupService extends ChannelStartupService {
 
   // Save the credentials, trying again when the database refuses: after 3 seconds, doubling up to
   // 60, 10 times in about 6 minutes. If all fail they stay marked as unsaved, and the next
-  // creds.update or the next connection starts over.
+  // creds.update or the next connection starts over. A connection that went silent refuses nothing
+  // and may never answer, so 30 seconds without an answer count as a refusal too: Prisma itself
+  // gives up waiting for a free connection after 10, and a save makes two queries.
   private async saveCreds(attempt = 1) {
     clearTimeout(this.credsTimer);
     const save = ++this.lastCredsSave;
     this.hasUnsavedCreds = true;
+    let limit: NodeJS.Timeout;
     try {
-      await this.instance.authState.saveCreds();
-      if (save === this.lastCredsSave) this.hasUnsavedCreds = false;
+      const write = this.instance.authState.saveCreds().then(() => this.credsLanded(save));
+      const silence = new Promise<never>((_, reject) => {
+        limit = setTimeout(() => reject(new Error('no answer in 30 seconds')), 30_000);
+      });
+      await Promise.race([write, silence]);
     } catch (error) {
       // A later save writes all that this one had, and after a logout there is nothing to save
       if (save !== this.lastCredsSave) return;
@@ -404,7 +412,22 @@ export class BaileysStartupService extends ChannelStartupService {
       const delayMs = Math.min(3000 * 2 ** (attempt - 1), 60_000);
       this.logger.warn(`Session not saved (${reason}), trying again in ${delayMs / 1000} seconds...`);
       this.credsTimer = setTimeout(() => this.saveCreds(attempt + 1), delayMs);
+    } finally {
+      clearTimeout(limit);
     }
+  }
+
+  // Saves may land out of order, and one given up as silent may still land. One that lands after a
+  // newer one may have put older credentials in the row, so they are saved again. The saves do not
+  // wait for each other: one that never answers would hold all the later ones.
+  private credsLanded(save: number) {
+    if (save < this.landedCredsSave) {
+      this.saveCreds();
+      return;
+    }
+    if (save <= this.erasedCredsSave) return;
+    this.landedCredsSave = save;
+    if (save === this.lastCredsSave) this.hasUnsavedCreds = false;
   }
 
   // When the upgrade to WebSocket is answered with an HTTP error and the server hangs up, Baileys
@@ -429,7 +452,8 @@ export class BaileysStartupService extends ChannelStartupService {
     clearTimeout(this.openTimer);
     // A save repeated after the logout would write the erased session again
     clearTimeout(this.credsTimer);
-    this.lastCredsSave++;
+    this.erasedCredsSave = this.lastCredsSave++;
+    this.landedCredsSave = 0;
     this.hasUnsavedCreds = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;

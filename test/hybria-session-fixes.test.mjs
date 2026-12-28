@@ -251,11 +251,13 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const sockets = [];
   // `failingReads` is how many of the next reads of the session fail while the rest works, and
   // `readOnly` refuses every write of it. `failingListings` is the same for the list of instances.
+  // While `held` is a list, a write of the session waits there until the test lets it land.
   const database = {
     up: true,
     readOnly: false,
     failingReads: 0,
     failingListings: 0,
+    held: null,
     session: { creds: JSON.stringify(JSON.stringify(creds)) },
   };
   const query = (run) => async (args) => {
@@ -264,7 +266,9 @@ function connection({ creds, wuid, qrCount = 0 }) {
   };
   const saveSession = query(({ data }) => {
     if (database.readOnly) throw new Error('write refused');
-    return (database.session = { creds: data.creds });
+    const write = () => (database.session = { creds: data.creds });
+    if (!database.held) return write();
+    return new Promise((resolve) => database.held.push(() => resolve(write())));
   });
   const prismaRepository = {
     session: {
@@ -340,6 +344,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
       'connectionUpdate',
       'connectToWhatsapp',
       'createClient',
+      'credsLanded',
       'defineAuthState',
       'eventHandler',
       'limitOpening',
@@ -1226,6 +1231,141 @@ test('T1: an old save that ends late does not hide that the newest one failed', 
   assert.equal(number.timers.length, 1, 'the newest is going to be saved again');
   number.timers.shift().run();
   assert.equal(ends.length, 3);
+});
+
+test('T1: an old save that lands after a newer one does not leave the old credentials', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const { database } = number;
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  const land = async (n) => {
+    database.held[n]();
+    await tick();
+  };
+  const state = () => [number.savedCreds().nextPreKeyId, number.instance.hasUnsavedCreds];
+
+  database.readOnly = true;
+  await number.changeCreds({ nextPreKeyId: 31 });
+  database.readOnly = false;
+  database.held = [];
+  number.retry(); // The repeat, slow to land
+  await tick();
+  await number.changeCreds({ nextPreKeyId: 61 });
+  assert.deepEqual(state(), [undefined, true]);
+  await land(1);
+  assert.deepEqual(state(), [61, false]);
+  await land(0);
+  assert.deepEqual(state(), [31, true], 'the row went back, and that is known');
+  assert.equal(database.held.length, 3, 'one more save is on its way');
+  await land(2);
+  assert.deepEqual(state(), [61, false]);
+
+  // In order, a newer save still on its way is no reason to save again
+  await number.changeCreds({ nextPreKeyId: 91 });
+  await number.changeCreds({ nextPreKeyId: 121 });
+  await land(3);
+  assert.deepEqual(state(), [91, true]);
+  await land(4);
+  assert.deepEqual(state(), [121, false]);
+  assert.equal(database.held.length, 5);
+  assert.equal(number.timers.length, 0, 'nothing left to repeat');
+});
+
+test('T1: a save that never answers is repeated, and does no harm if it lands later', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const { database } = number;
+  const warnings = [];
+  number.instance.logger = Object.assign(new quietLogger(), { warn: (message) => warnings.push(message) });
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  const delays = () => number.timers.map(({ ms }) => ms);
+
+  database.held = [];
+  await number.changeCreds({ nextPreKeyId: 31 });
+  assert.deepEqual(delays(), [30_000]);
+  number.retry();
+  await tick();
+  assert.deepEqual(delays(), [3000], 'the usual back-off');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /not saved/);
+  assert.equal(number.instance.hasUnsavedCreds, true);
+
+  const [abandoned] = database.held;
+  database.held = null;
+  await number.retry();
+  await number.changeCreds({ nextPreKeyId: 61 });
+  assert.equal(number.savedCreds().nextPreKeyId, 61);
+  abandoned();
+  await tick();
+  assert.equal(number.savedCreds().nextPreKeyId, 61);
+  assert.equal(number.instance.hasUnsavedCreds, false);
+  assert.equal(number.timers.length, 0);
+});
+
+test('T1: a connection that waits for a save that never answers fails and is tried again', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  number.database.readOnly = true;
+  await number.changeCreds({ nextPreKeyId: 31 });
+  number.database.readOnly = false;
+  number.database.held = [];
+  const connecting = assert.rejects(number.instance.connectToWhatsapp(), 'instead of waiting for ever');
+  await tick();
+  assert.deepEqual(
+    number.timers.map(({ ms }) => ms),
+    [30_000],
+  );
+  await number.elapse();
+  await connecting;
+  assert.deepEqual(number.effects, ['connect'], 'no second socket');
+  number.database.held = null;
+  await number.elapse();
+  assert.equal(number.savedCreds().nextPreKeyId, 31);
+});
+
+test('T1: a save that lands during or after a logout brings nothing back', async () => {
+  for (const action of ['logout', 'deleteInstance']) {
+    const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    const { database } = number;
+    await number.instance.connectToWhatsapp();
+    await number.update('open');
+    const held = (database.held = []);
+    await number.changeCreds({ nextPreKeyId: 31 });
+    await number.changeCreds({ nextPreKeyId: 61 });
+    await number.changeCreds({ nextPreKeyId: 91 });
+    held[2]();
+    await tick();
+    number.sockets.at(-1).logout = async () => {
+      held[1]();
+      await tick();
+      held[0]();
+      await tick();
+    };
+    await number.api[action]({ instanceName: 'numero_a' });
+    await tick();
+    await number.elapse();
+    await tick();
+    assert.equal(held.length, 3, `no save starts after a ${action}`);
+    assert.equal(database.session, null, action);
+  }
+
+  // The same process pairs the number again, and only then a save of the erased session lands
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net', qrCount: 1 });
+  const { database } = number;
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  const held = (database.held = []);
+  await number.changeCreds({ nextPreKeyId: 31 });
+  database.held = null;
+  await number.close(401);
+  await tick();
+  await number.instance.connectToWhatsapp();
+  const again = { me: { id: 'paired again' }, account: { details: 'signed at the new pairing' } };
+  await number.changeCreds(again);
+  held[0]();
+  await tick();
+  assert.deepEqual(number.savedCreds(), again);
 });
 
 test('T1: a number logged out or deleted while its save is being repeated leaves no session', async () => {
