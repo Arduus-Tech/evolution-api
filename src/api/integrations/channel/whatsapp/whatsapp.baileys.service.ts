@@ -269,6 +269,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private reconnectTimer?: NodeJS.Timeout; // Kept while its attempt runs; unset once cancelled
   // Outlives `authState`: a retry that loads blank credentials for a paired number is refused
   private isPaired = false;
+  private hasUnsavedCreds = false; // The credentials in memory are newer than the saved ones
+  private lastCredsSave = 0; // Number of the latest save, so that an older one cannot answer for it
+  private credsTimer?: NodeJS.Timeout;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -379,8 +382,36 @@ export class BaileysStartupService extends ChannelStartupService {
     if (hadSession) this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
   }
 
+  // Save the credentials, trying again when the database refuses: after 3 seconds, doubling up to
+  // 60, 10 times in about 6 minutes. If all fail they stay marked as unsaved, and the next
+  // creds.update or the next connection starts over.
+  private async saveCreds(attempt = 1) {
+    clearTimeout(this.credsTimer);
+    const save = ++this.lastCredsSave;
+    this.hasUnsavedCreds = true;
+    try {
+      await this.instance.authState.saveCreds();
+      if (save === this.lastCredsSave) this.hasUnsavedCreds = false;
+    } catch (error) {
+      // A later save writes all that this one had, and after a logout there is nothing to save
+      if (save !== this.lastCredsSave) return;
+      const reason = (error as Error)?.message;
+      if (attempt > 10) {
+        this.logger.error(`The session is NOT saved, a restart now would lose it (${reason})`);
+        return;
+      }
+      const delayMs = Math.min(3000 * 2 ** (attempt - 1), 60_000);
+      this.logger.warn(`Session not saved (${reason}), trying again in ${delayMs / 1000} seconds...`);
+      this.credsTimer = setTimeout(() => this.saveCreds(attempt + 1), delayMs);
+    }
+  }
+
   // The number was logged out or deleted: no retry may bring it back.
   public stopReconnecting() {
+    // A save repeated after the logout would write the erased session again
+    clearTimeout(this.credsTimer);
+    this.lastCredsSave++;
+    this.hasUnsavedCreds = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.reconnectAttempts = 0;
@@ -761,6 +792,14 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
+    // What is loaded below replaces the credentials in memory. While those are newer than the saved
+    // ones, a pairing included, they are saved first. If that fails there is no socket: the next
+    // retry tries again, and meanwhile WhatsApp keeps the messages that could not be stored here.
+    if (this.hasUnsavedCreds) {
+      await this.saveCreds();
+      if (this.hasUnsavedCreds) throw new Error('The session in memory could not be saved yet');
+    }
+
     const authState = await this.defineAuthState();
     // A socket with blank credentials would log a paired number in as a new device, ask for QR
     // codes nobody scans and stop reconnecting. Throwing leaves it to the next retry.
@@ -2184,7 +2223,12 @@ export class BaileysStartupService extends ChannelStartupService {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
-            // Before the settings read: if the database is down, a close must still schedule a retry
+            // Both before the settings read: if the database is down, the credentials must still be
+            // saved later, and a close must still schedule a retry
+            if (events['creds.update']) {
+              this.saveCreds();
+            }
+
             if (events['connection.update']) {
               this.connectionUpdate(events['connection.update']);
             }
@@ -2209,10 +2253,6 @@ export class BaileysStartupService extends ChannelStartupService {
               }
 
               this.sendDataWebhook(Events.CALL, call);
-            }
-
-            if (events['creds.update']) {
-              this.instance.authState.saveCreds();
             }
 
             if (events['messaging-history.set']) {

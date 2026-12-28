@@ -248,12 +248,17 @@ function connection({ creds, wuid, qrCount = 0 }) {
   const effects = [];
   const timers = [];
   const sockets = [];
-  // `failingReads` is how many of the next reads of the session fail while the rest works
-  const database = { up: true, failingReads: 0, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
+  // `failingReads` is how many of the next reads of the session fail while the rest works, and
+  // `readOnly` refuses every write of it
+  const database = { up: true, readOnly: false, failingReads: 0, session: { creds: JSON.stringify(JSON.stringify(creds)) } };
   const query = (run) => async (args) => {
     if (!database.up) throw new Error('database unreachable');
     return run(args);
   };
+  const saveSession = query(({ data }) => {
+    if (database.readOnly) throw new Error('write refused');
+    return (database.session = { creds: data.creds });
+  });
   const prismaRepository = {
     session: {
       findUnique: query(() => {
@@ -261,8 +266,8 @@ function connection({ creds, wuid, qrCount = 0 }) {
         return database.session;
       }),
       findFirst: query(() => database.session),
-      create: query(({ data }) => (database.session = { creds: data.creds })),
-      update: query(({ data }) => (database.session = { creds: data.creds })),
+      create: saveSession,
+      update: saveSession,
       delete: query(() => (database.session = null)),
       deleteMany: query(() => (database.session = null)),
     },
@@ -308,6 +313,7 @@ function connection({ creds, wuid, qrCount = 0 }) {
       'eventHandler',
       'logoutClosedInstance',
       'logoutInstance',
+      'saveCreds',
       'scheduleReconnect',
       'stopReconnecting',
     ],
@@ -412,6 +418,14 @@ function connection({ creds, wuid, qrCount = 0 }) {
         lastDisconnect: { error: { output: { statusCode } }, date: new Date() },
       }),
     retry: () => timers.shift().run(),
+    // Baileys changes the credentials in place and then announces it
+    changeCreds: async (creds) => {
+      Object.assign(instance.instance.authState.state.creds, creds);
+      await sockets.at(-1).receive({ 'creds.update': creds });
+      await instance.eventProcessingQueue;
+      await tick();
+    },
+    savedCreds: () => database.session && JSON.parse(JSON.parse(database.session.creds)),
     // Let every pending retry fire, if any is left
     elapse: async () => {
       for (const { run } of timers.splice(0)) await run();
@@ -1072,6 +1086,113 @@ test('R4: a number logged out while its first load is being retried does not com
   assert.equal(number.timers.length, 0);
   assert.equal(number.database.session, null, 'no session left for the next restart');
   assert.deepEqual(number.effects, ['logout.instance'], 'and no connection');
+});
+
+test('T1: a pairing whose save fails is kept in memory and reconnects once it can be saved', async () => {
+  const number = connection({ creds: {}, qrCount: 1 });
+  await number.instance.connectToWhatsapp();
+  number.database.readOnly = true;
+  await number.changeCreds(PAIRED);
+  assert.equal(number.savedCreds().account, undefined, 'the row is still blank');
+  await number.close(515); // WhatsApp asks for a restart right after a pairing
+  for (let n = 0; n < 3; n++) {
+    await number.elapse();
+    assert.deepEqual(number.effects, ['connect'], 'no socket and no logout while it is not saved');
+    assert.ok(number.timers.length > 0, 'something is still going to try again');
+  }
+  await assert.rejects(number.instance.connectToWhatsapp(), 'a manual connect says that it failed');
+
+  number.database.readOnly = false;
+  await number.elapse();
+  await number.elapse();
+  assert.deepEqual(number.savedCreds(), PAIRED);
+  assert.deepEqual(number.effects, ['connect', 'connect']);
+  assert.equal(number.instance.instance.authState.state.creds.account.details, PAIRED.account.details);
+});
+
+test('T1: a manual connect after the database is back uses the pairing that was not saved', async () => {
+  const number = connection({ creds: {}, qrCount: 1 });
+  await number.instance.connectToWhatsapp();
+  number.database.readOnly = true;
+  await number.changeCreds(PAIRED);
+  await number.close(515);
+  number.database.readOnly = false;
+  await number.instance.connectToWhatsapp();
+  assert.deepEqual(number.savedCreds(), PAIRED);
+});
+
+test('T1: credentials that change while the database is down are saved when it is back', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  number.database.up = false;
+  await number.changeCreds({ nextPreKeyId: 31 });
+  await number.elapse();
+  number.database.up = true;
+  await number.elapse();
+  assert.equal(number.savedCreds().nextPreKeyId, 31);
+  assert.equal(number.timers.length, 0, 'nothing left to repeat');
+});
+
+test('T1: a save that keeps failing backs off, stops with an error and is not forgotten', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  const errors = [];
+  number.instance.logger = Object.assign(new quietLogger(), { error: (message) => errors.push(message) });
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  number.database.readOnly = true;
+  await number.changeCreds({ nextPreKeyId: 31 });
+  const delays = [];
+  while (number.timers.length && delays.length < 50) {
+    assert.equal(errors.length, 0);
+    delays.push(number.timers[0].ms);
+    await number.retry();
+  }
+  assert.deepEqual(delays, [3000, 6000, 12000, 24000, 48000, 60000, 60000, 60000, 60000, 60000]);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /NOT saved/);
+
+  number.database.readOnly = false;
+  await number.close(428);
+  await number.retry();
+  assert.equal(number.savedCreds().nextPreKeyId, 31, 'the next connection saves before it loads');
+  assert.equal(number.instance.instance.authState.state.creds.nextPreKeyId, 31);
+});
+
+test('T1: an old save that ends late does not hide that the newest one failed', async () => {
+  const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+  await number.instance.connectToWhatsapp();
+  await number.update('open');
+  const ends = [];
+  number.instance.instance.authState.saveCreds = () =>
+    new Promise((resolve, reject) => ends.push({ resolve, reject }));
+  await number.changeCreds({ nextPreKeyId: 31 });
+  await number.changeCreds({ nextPreKeyId: 61 });
+  assert.equal(ends.length, 2);
+  ends[1].reject(new Error('write refused'));
+  await tick();
+  ends[0].resolve();
+  await tick();
+  assert.equal(number.timers.length, 1, 'the newest is going to be saved again');
+  number.timers.shift().run();
+  assert.equal(ends.length, 3);
+});
+
+test('T1: a number logged out or deleted while its save is being repeated leaves no session', async () => {
+  for (const action of ['logout', 'deleteInstance']) {
+    const number = connection({ creds: PAIRED, wuid: '1@s.whatsapp.net' });
+    await number.instance.connectToWhatsapp();
+    await number.update('open');
+    number.database.readOnly = true;
+    await number.changeCreds({ nextPreKeyId: 31 });
+    assert.equal(number.timers.length, 1, 'a save is pending');
+    number.database.readOnly = false;
+    await number.api[action]({ instanceName: 'numero_a' });
+    await tick();
+    await number.elapse();
+    await tick();
+    assert.equal(number.database.session, null, action);
+  }
 });
 
 // The real version lookup. `cache` is what Redis does, `online` whether WhatsApp answers, with

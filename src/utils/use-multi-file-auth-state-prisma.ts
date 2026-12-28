@@ -17,31 +17,25 @@ const fixFileName = (file: string): string | undefined => {
 };
 
 export async function keyExists(sessionId: string): Promise<any> {
-  try {
-    const key = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
-    return !!key;
-  } catch {
-    return false;
-  }
+  const key = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
+  return !!key;
 }
 
+// A failed save throws: swallowed, it would leave the caller sure that the session is in the
+// database while the row is still the old one, or blank right after a pairing.
 export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
   const exists = await keyExists(sessionId);
-  try {
-    if (!exists)
-      return await prismaRepository.session.create({
-        data: {
-          sessionId: sessionId,
-          creds: JSON.stringify(keyJson),
-        },
-      });
-    await prismaRepository.session.update({
-      where: { sessionId: sessionId },
-      data: { creds: JSON.stringify(keyJson) },
+  if (!exists)
+    return await prismaRepository.session.create({
+      data: {
+        sessionId: sessionId,
+        creds: JSON.stringify(keyJson),
+      },
     });
-  } catch {
-    return null;
-  }
+  await prismaRepository.session.update({
+    where: { sessionId: sessionId },
+    data: { creds: JSON.stringify(keyJson) },
+  });
 }
 
 // null means that no session is saved. A failed read throws: taken for "no session", it would
