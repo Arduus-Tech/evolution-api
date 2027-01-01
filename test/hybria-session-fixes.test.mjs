@@ -6,6 +6,7 @@
 // compiled 2.3.7 bundle) plus an /instance/create test for S1.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -1586,4 +1587,164 @@ test('R5: the bundled version is used only until the second source answers again
       assert.equal(await lookup.run(), '2.3000.999', 'a real answer is still cached');
     }
   }
+});
+
+// ---------------------------------------------------------------- D1
+
+const STORAGE = 'src/api/integrations/storage/s3/libs/minio.server.ts';
+const MINUTE = 60_000;
+
+// The storage module with the real minio client, against a local server in the place of the bucket.
+// `answer` is what the ECS address answers: it can be changed during the test.
+async function storage(t, { env = { AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/v2/credentials/id' }, keys = {} } = {}) {
+  const s = { now: Date.now(), asked: [], requests: [], logs: [], answer: null };
+  s.role = (name, minutes = 360) => ({
+    RoleArn: 'role',
+    AccessKeyId: `key-${name}`,
+    SecretAccessKey: `secret-${name}`,
+    Token: `token-${name}`,
+    Expiration: new Date(s.now + minutes * MINUTE).toISOString(),
+  });
+  s.answer = () => s.role('a');
+  const server = createServer((req, res) => {
+    let size = 0;
+    req.on('data', (chunk) => (size += chunk.length));
+    req.on('end', () => {
+      s.requests.push({ method: req.method, url: req.url, headers: req.headers, size });
+      res.setHeader('etag', '"etag"');
+      // What a role that only reads and writes files gets for anything else
+      res.statusCode = s.allowed(req) ? 200 : 403;
+      res.end(s.allowed(req) ? '' : '<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>');
+    });
+  });
+  s.allowed = (req) => req.method === 'PUT' && /^\/bucket\/evolution-api\/[^?]+$/.test(req.url);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const config = {
+    ENABLE: true,
+    ENDPOINT: '127.0.0.1',
+    PORT: server.address().port,
+    USE_SSL: false,
+    BUCKET_NAME: 'bucket',
+    REGION: 'region-1',
+    SKIP_POLICY: true,
+    ...keys,
+  };
+  const log = (level) => (value) => s.logs.push(`${level} ${value?.stack ?? value}`);
+  s.load = async () => {
+    Object.assign(
+      s,
+      loadTs(
+        STORAGE,
+        {
+          path: require('node:path').posix,
+          '@config/env.config': { ConfigService: class { get = () => config; } },
+          '@config/logger.config': {
+            Logger: class {
+              info = log('info');
+              warn = log('warn');
+              error = log('error');
+            },
+          },
+          '@exceptions': { BadRequestException: class extends Error {} },
+        },
+        undefined,
+        {
+          process: { env },
+          AbortSignal,
+          Date: { now: () => s.now, parse: Date.parse },
+          fetch: async (url) => {
+            s.asked.push(url);
+            const body = await s.answer();
+            return { ok: !body.status, status: body.status ?? 200, json: async () => body };
+          },
+        },
+      ),
+    );
+    await settle(() => s.logs.length > 0);
+  };
+  s.upload = (name = 'photo.jpg', file = Buffer.from('file')) =>
+    s.uploadFile(name, file, file.length, { 'Content-Type': 'image/jpeg' });
+  await s.load();
+  return s;
+}
+
+const signedBy = (url) => new URL(url).searchParams.get('X-Amz-Security-Token');
+
+test('D1: without a fixed key the upload and the signed URL use the role of the task', async (t) => {
+  const s = await storage(t);
+  assert.deepEqual(s.asked, ['http://169.254.170.2/v2/credentials/id']);
+  assert.equal(s.requests.length, 0, 'the start does not list or create the bucket');
+  assert.deepEqual(s.logs, ['info S3 Bucket bucket - ON (task role)']);
+
+  assert.equal((await s.upload()).etag, 'etag');
+  const [put] = s.requests;
+  assert.equal(put.headers['x-amz-security-token'], 'token-a');
+  assert.match(put.headers.authorization, /Credential=key-a\//);
+
+  const url = await s.getObjectUrl('photo.jpg');
+  assert.equal(signedBy(url), 'token-a', 'S3 refuses a URL signed by a role without its token');
+  assert.match(new URL(url).searchParams.get('X-Amz-Credential'), /^key-a\//);
+});
+
+test('D1: a file above 64 MB goes in one PUT, without listing the bucket', async (t) => {
+  const s = await storage(t);
+  const size = 65 * 1024 * 1024;
+  assert.equal((await s.upload('video.mp4', Buffer.alloc(size))).etag, 'etag');
+  assert.deepEqual(
+    s.requests.map((request) => [request.method, request.size]),
+    [['PUT', size]],
+  );
+});
+
+test('D1: new credentials are used within a minute, with one read for parallel messages', async (t) => {
+  const s = await storage(t);
+  s.answer = () => s.role('b');
+  assert.equal(signedBy(await s.getObjectUrl('photo.jpg')), 'token-a');
+  assert.equal(s.asked.length, 1, 'not one read per message');
+  s.now += MINUTE;
+  const urls = await Promise.all([1, 2, 3].map(() => s.getObjectUrl('photo.jpg')));
+  assert.deepEqual(urls.map(signedBy), ['token-b', 'token-b', 'token-b']);
+  assert.equal(s.asked.length, 2);
+});
+
+test('D1: a failed renewal keeps the valid credentials, and fails only after they expire', async (t) => {
+  const s = await storage(t);
+  s.answer = () => ({ status: 500 });
+  for (let n = 0; n < 5; n++) {
+    s.now += MINUTE;
+    assert.equal(signedBy(await s.getObjectUrl('photo.jpg')), 'token-a');
+  }
+  assert.equal(s.logs.filter((line) => line.startsWith('warn')).length, 1, 'one line, not one a minute');
+
+  s.now += 355 * MINUTE - 10_000;
+  assert.equal(signedBy(await s.getObjectUrl('photo.jpg')), 'token-a');
+  s.now += 10_000;
+  await assert.rejects(s.getObjectUrl('photo.jpg'), /HTTP 500/);
+  assert.equal(s.asked.length, 8, 'it asks again as soon as they expire');
+  const asked = s.asked.length;
+  assert.match((await s.upload()).message, /HTTP 500/, 'the upload returns the error, as before');
+  assert.equal(s.asked.length, asked, 'a failure is not repeated for every message');
+  assert.equal(s.requests.length, 0);
+
+  s.answer = () => s.role('c');
+  s.now += 5_000;
+  assert.equal(signedBy(await s.getObjectUrl('photo.jpg')), 'token-c', 'it recovers alone');
+  assert.ok(!s.logs.join().includes('secret-'), 'no secret in the log');
+});
+
+test('D1: with a fixed key nothing changes, even on ECS', async (t) => {
+  const s = await storage(t, { keys: { ACCESS_KEY: 'fixed', SECRET_KEY: 'fixed-secret' } });
+  assert.equal((await s.upload()).etag, 'etag');
+  assert.equal(s.asked.length, 0);
+  assert.deepEqual(
+    s.requests.slice(0, 2).map((request) => `${request.method} ${request.url}`),
+    ['GET /', 'PUT /bucket'],
+    'the start still looks for the bucket',
+  );
+  assert.match(s.requests.at(-1).headers.authorization, /Credential=fixed\//);
+  assert.equal(signedBy(await s.getObjectUrl('photo.jpg')), null);
 });
